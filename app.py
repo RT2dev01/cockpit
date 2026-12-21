@@ -47,7 +47,7 @@ with tab2:
         horizontal=True
     )
 
-    # ---------- NETTOYER / TRANSFORMER ----------
+    # ==================== NETTOYER / TRANSFORMER ====================
     if action == "Nettoyer / transformer":
         col1, col2 = st.columns(2)
         with col1:
@@ -58,110 +58,118 @@ with tab2:
 
         if st.button("Traiter", type="primary"):
             if donnees.strip():
-                try:
-                    lignes_propres = []
-                    for ligne in donnees.strip().split("\n"):
-                        parties = [p.strip() for p in ligne.split("\t") if p.strip()]
-                        if not parties:
-                            continue
-                        date_brute = parties[0]
+                lignes_propres = []
+                for ligne in donnees.strip().split("\n"):
+                    parties = [p.strip() for p in ligne.split("\t") if p.strip()]
+                    if not parties:
+                        continue
+                    date_brute = parties[0]
+                    try:
+                        dt = datetime.fromisoformat(date_brute.replace("Z", "+00:00"))
+                        date_propre = dt.strftime("%d.%m.%Y %H:%M")
+                    except:
+                        date_propre = date_brute
+                    valeurs = []
+                    for val in parties[1:]:
+                        v_clean = (val.replace("\u00a0", "").replace(" ", "")
+                                      .replace("kWh", "").replace("kW", "")
+                                      .replace(",", ".").strip())
                         try:
-                            dt = datetime.fromisoformat(date_brute.replace("Z", "+00:00"))
-                            date_propre = dt.strftime("%d.%m.%Y %H:%M")
+                            v_num = float(v_clean)
+                            if conversion == "kWh → kW":
+                                v_num *= 4
+                            elif conversion == "kW → kWh":
+                                v_num /= 4
+                            v_num *= ti
+                            valeurs.append(round(v_num, 3))
                         except:
-                            date_propre = date_brute
-                        valeurs = []
-                        for val in parties[1:]:
-                            v_clean = (val.replace("\u00a0", "")
-                                          .replace(" ", "")
-                                          .replace("kWh", "")
-                                          .replace("kW", "")
-                                          .replace(",", ".")
-                                          .strip())
-                            try:
-                                v_num = float(v_clean)
-                                if conversion == "kWh → kW":
-                                    v_num *= 4
-                                elif conversion == "kW → kWh":
-                                    v_num /= 4
-                                v_num *= ti
-                                valeurs.append(round(v_num, 3))
-                            except:
-                                valeurs.append(v_clean)
-                        lignes_propres.append([date_propre] + valeurs)
-                    if lignes_propres:
-                        st.session_state["resultat"] = pd.DataFrame(lignes_propres)
-                        st.success(f"{len(lignes_propres)} lignes traitées")
-                except Exception as e:
-                    st.error(str(e))
-            else:
-                st.warning("Colle des données")
+                            valeurs.append(v_clean)
+                    lignes_propres.append([date_propre] + valeurs)
+                if lignes_propres:
+                    st.session_state["resultat"] = pd.DataFrame(lignes_propres)
+                    st.success(f"{len(lignes_propres)} lignes traitées")
 
         if "resultat" in st.session_state:
             st.dataframe(st.session_state["resultat"])
             st.text_area("À copier", st.session_state["resultat"].to_csv(index=False, sep="\t", header=False), height=200)
 
-    # ---------- GÉNÉRER QUARTS D'HEURE ----------
+    # ==================== GÉNÉRER QUARTS D'HEURE ====================
     elif action == "Générer quarts d'heure vides":
         d1 = st.date_input("Date début")
         d2 = st.date_input("Date fin")
         if st.button("Générer les 15 min"):
-            dates = pd.date_range(d1, d2 + pd.Timedelta(days=1), freq="15min")[:-1]
+            dates = pd.date_range(start=d1, end=d2 + pd.Timedelta(days=1), freq="15min")[:-1]
             df_gen = pd.DataFrame({"Date": dates.strftime("%d.%m.%Y %H:%M")})
             st.dataframe(df_gen)
-            st.text_area("Copier", df_gen.to_csv(index=False, sep="\t", header=False), height=200)
+            st.text_area("À copier", df_gen.to_csv(index=False, sep="\t", header=False), height=200)
 
-    # ---------- TRAITER INDEX JOURNALIERS ----------
+    # ==================== TRAITER INDEX JOURNALIERS ====================
     elif action == "Traiter des index journaliers":
         mode_index = st.radio("Traitement", ["Calculer la consommation totale", "Lisser en courbe 15 min"], horizontal=True)
-        ti = st.number_input("Coefficient TI", min_value=0.0, value=1.0, step=0.1, key="ti_index")
-        donnees = st.text_area("Colle les index ici", height=250, key="index_data")
+        ti = st.number_input("Coefficient TI", min_value=0.0, value=1.0, step=0.1, key="ti_idx")
+        donnees = st.text_area("Colle les index ici", height=250)
 
         if st.button("Traiter les index", type="primary"):
-            if donnees.strip():
-                try:
-                    lignes = []
-                    for ligne in donnees.strip().split("\n"):
-                        parties = [p.strip() for p in ligne.split("\t") if p.strip()]
-                        if len(parties) < 2:
-                            continue
-                        date_brute = parties[0]
+            if not donnees.strip():
+                st.warning("Colle des données")
+            else:
+                lignes = []
+                for ligne in donnees.strip().split("\n"):
+                    parties = [p.strip() for p in ligne.split("\t") if p.strip()]
+                    if len(parties) < 2:
+                        continue
+                    date_brute = parties[0]
+                    try:
+                        dt = datetime.fromisoformat(date_brute.replace("Z", "+00:00"))
+                        date_p = dt.strftime("%d.%m.%Y")
+                    except:
+                        date_p = date_brute[:10]
+                    vals = []
+                    for v in parties[1:]:
+                        vc = v.replace("\u00a0", "").replace(" ", "").replace("kWh", "").replace(",", ".").strip()
                         try:
-                            dt = datetime.fromisoformat(date_brute.replace("Z", "+00:00"))
-                            date_p = dt.strftime("%d.%m.%Y")
+                            vals.append(float(vc) * ti)
                         except:
-                            date_p = date_brute[:10]
-                        vals = []
-                        for v in parties[1:]:
-                            vc = v.replace("\u00a0","").replace(" ","").replace("kWh","").replace(",",".").strip()
-                            try:
-                                vals.append(float(vc) * ti)
-                            except:
-                                vals.append(vc)
-                        lignes.append([date_p] + vals)
+                            vals.append(None)
+                    lignes.append([date_p] + vals)
 
-                    if len(lignes) >= 2:
-                        df = pd.DataFrame(lignes)
-                        if mode_index == "Calculer la consommation totale":
-                            cols_num = df.select_dtypes(include="number").columns
-                            msg = ""
-                            for i, col in enumerate(cols_num):
+                if len(lignes) < 2:
+                    st.warning("Minimum 2 lignes requises")
+                else:
+                    df = pd.DataFrame(lignes)
+                    df.columns = ["Date"] + [f"Col{i}" for i in range(1, df.shape[1])]
+
+                    if mode_index == "Calculer la consommation totale":
+                        msg = ""
+                        for col in df.columns[1:]:
+                            if pd.api.types.is_numeric_dtype(df[col]):
                                 conso = df[col].iloc[-1] - df[col].iloc[0]
-                                msg += f"Colonne {i+1} : {conso:.2f} kWh\n"
-                            st.success(msg if msg else "Aucune colonne numérique")
-                            st.dataframe(df)
-                        else:
-                            st.info("Lissage en 15 min")
-                            # Version simplifiée : on affiche juste les données nettoyées pour l’instant
-                            st.dataframe(df)
-                            st.session_state["resultat_index"] = df
+                                msg += f"{col} : {conso:.3f} kWh\n"
+                        st.success(msg)
+                        st.dataframe(df)
                     else:
-                        st.warning("Au moins 2 lignes nécessaires")
-                except Exception as e:
-                    st.error(str(e))
+                        result = []
+                        for i in range(len(df) - 1):
+                            try:
+                                d_start = datetime.strptime(df.iloc[i]["Date"], "%d.%m.%Y")
+                            except:
+                                continue
+                            for col in df.columns[1:]:
+                                if pd.api.types.is_numeric_dtype(df[col]):
+                                    conso_jour = df[col].iloc[i+1] - df[col].iloc[i]
+                                    pas = conso_jour / 96
+                                    for q in range(96):
+                                        moment = d_start + timedelta(minutes=15*q)
+                                        result.append([moment.strftime("%d.%m.%Y %H:%M"), col, round(pas, 4)])
+                        if result:
+                            df_15 = pd.DataFrame(result, columns=["Date", "Colonne", "Valeur_15min"])
+                            st.session_state["courbe"] = df_15
+                            st.success(f"{len(df_15)} points générés")
 
-        if "resultat_index" in st.session_state:
-            st.dataframe(st.session_state["resultat_index"])
+        if "courbe" in st.session_state and mode_index == "Lisser en courbe 15 min":
+            st.dataframe(st.session_state["courbe"])
+            st.text_area("À copier", st.session_state["courbe"].to_csv(index=False, sep="\t"), height=250)
+
 
 with tab3:
     st.header("Analyseur")

@@ -1,65 +1,172 @@
 import streamlit as st
+import pandas as pd
+from io import BytesIO, StringIO
+from datetime import datetime
 
-st.title("Mon logiciel de trésorerie")
+st.set_page_config(page_title="Data Manager", layout="wide")
+st.title("Gestion de données")
 
-# Initialiser la liste
-if "mouvements" not in st.session_state:
-    st.session_state.mouvements = []
+tab1, tab2, tab3, tab4 = st.tabs(["Indextrad", "DataTranslate", "Analyseur", "Autres"])
 
-# Menu de navigation
-page = st.sidebar.selectbox("Menu", ["Saisie", "Compta générale", "Statistiques"])
+# ==================== INDEXTRAD ====================
+with tab1:
+    st.header("Indextrad")
+    mode = st.radio("Mode", ["Fichier", "Saisie manuelle"], horizontal=True)
+    unite = st.selectbox("Unité", ["kWh", "MWh"])
+    sens = st.selectbox("Sens", ["Soutirage", "Refoulement"])
 
-# Fonction pour calculer les totaux
-def calculer_totaux():
-    total_entrees = 0
-    total_sorties = 0
-    for m in st.session_state.mouvements:
-        if m["type"] == "Entrée":
-            total_entrees += m["montant"]
-        else:
-            total_sorties += m["montant"]
-    solde = total_entrees - total_sorties
-    return total_entrees, total_sorties, solde
-
-if page == "Saisie":
-    st.header("Ajouter un mouvement")
-    
-    nom = st.text_input("Nom du mouvement")
-    montant = st.number_input("Montant", min_value=0.0, step=0.01)
-    type_mouvement = st.selectbox("Type", ["Entrée", "Sortie"])
-
-    if st.button("Ajouter"):
-        if nom:
-            mouvement = {
-                "nom": nom,
-                "montant": montant,
-                "type": type_mouvement
-            }
-            st.session_state.mouvements.append(mouvement)
-            st.success("Mouvement ajouté !")
-        else:
-            st.warning("Merci de mettre un nom.")
-
-    st.subheader("Liste des mouvements")
-    if st.session_state.mouvements:
-        for m in st.session_state.mouvements:
-            st.write(f"{m['nom']} - {m['montant']} CHF ({m['type']})")
+    if mode == "Fichier":
+        fichier = st.file_uploader("Fichier", type=["csv", "xlsx"])
+        if fichier:
+            try:
+                df = pd.read_excel(fichier) if fichier.name.endswith("xlsx") else pd.read_csv(fichier)
+                st.dataframe(df.head())
+                conso_hp = float(df.iloc[-1]["Index HP"]) - float(df.iloc[0]["Index HP"])
+                conso_hc = float(df.iloc[-1]["Index HC"]) - float(df.iloc[0]["Index HC"])
+                st.success(f"HP : {conso_hp:.2f} {unite} | HC : {conso_hc:.2f} {unite} ({sens})")
+            except Exception as e:
+                st.error("Vérifie les colonnes Index HP et Index HC")
+                st.write(str(e))
     else:
-        st.write("Aucun mouvement pour le moment.")
+        c1, c2 = st.columns(2)
+        with c1:
+            hp_d = st.number_input("HP début", min_value=0.0)
+            hc_d = st.number_input("HC début", min_value=0.0)
+        with c2:
+            hp_f = st.number_input("HP fin", min_value=0.0)
+            hc_f = st.number_input("HC fin", min_value=0.0)
+        if st.button("Calculer la consommation"):
+            st.success(f"HP : {hp_f - hp_d:.2f} {unite} | HC : {hc_f - hc_d:.2f} {unite}")
 
-elif page == "Compta générale":
-    st.header("Compta générale")
-    
-    total_entrees, total_sorties, solde = calculer_totaux()
-    
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Total Entrées", f"{total_entrees:.2f} CHF")
-    col2.metric("Total Sorties", f"{total_sorties:.2f} CHF")
-    col3.metric("Solde", f"{solde:.2f} CHF")
-    
-    st.subheader("Détail des mouvements")
-    if st.session_state.mouvements:
-        for m in st.session_state.mouvements:
-            st.write(f"{m['nom']} - {m['montant']} CHF ({m['type']})")
-    else:
-        st.write("Aucun mouvement pour le moment.")
+# ==================== DATATRANSLATE ====================
+with tab2:
+    st.header("DataTranslate")
+    action = st.radio(
+        "Action",
+        ["Nettoyer / transformer", "Générer quarts d'heure vides", "Traiter des index journaliers"],
+        horizontal=True
+    )
+
+    # ---------- NETTOYER / TRANSFORMER ----------
+    if action == "Nettoyer / transformer":
+        col1, col2 = st.columns(2)
+        with col1:
+            conversion = st.selectbox("Conversion", ["Aucune", "kWh → kW", "kW → kWh"])
+            ti = st.number_input("Coefficient TI", min_value=0.0, value=1.0, step=0.1)
+        with col2:
+            donnees = st.text_area("Colle tes données ici", height=300)
+
+        if st.button("Traiter", type="primary"):
+            if donnees.strip():
+                try:
+                    lignes_propres = []
+                    for ligne in donnees.strip().split("\n"):
+                        parties = [p.strip() for p in ligne.split("\t") if p.strip()]
+                        if not parties:
+                            continue
+                        date_brute = parties[0]
+                        try:
+                            dt = datetime.fromisoformat(date_brute.replace("Z", "+00:00"))
+                            date_propre = dt.strftime("%d.%m.%Y %H:%M")
+                        except:
+                            date_propre = date_brute
+                        valeurs = []
+                        for val in parties[1:]:
+                            v_clean = (val.replace("\u00a0", "")
+                                          .replace(" ", "")
+                                          .replace("kWh", "")
+                                          .replace("kW", "")
+                                          .replace(",", ".")
+                                          .strip())
+                            try:
+                                v_num = float(v_clean)
+                                if conversion == "kWh → kW":
+                                    v_num *= 4
+                                elif conversion == "kW → kWh":
+                                    v_num /= 4
+                                v_num *= ti
+                                valeurs.append(round(v_num, 3))
+                            except:
+                                valeurs.append(v_clean)
+                        lignes_propres.append([date_propre] + valeurs)
+                    if lignes_propres:
+                        st.session_state["resultat"] = pd.DataFrame(lignes_propres)
+                        st.success(f"{len(lignes_propres)} lignes traitées")
+                except Exception as e:
+                    st.error(str(e))
+            else:
+                st.warning("Colle des données")
+
+        if "resultat" in st.session_state:
+            st.dataframe(st.session_state["resultat"])
+            st.text_area("À copier", st.session_state["resultat"].to_csv(index=False, sep="\t", header=False), height=200)
+
+    # ---------- GÉNÉRER QUARTS D'HEURE ----------
+    elif action == "Générer quarts d'heure vides":
+        d1 = st.date_input("Date début")
+        d2 = st.date_input("Date fin")
+        if st.button("Générer les 15 min"):
+            dates = pd.date_range(d1, d2 + pd.Timedelta(days=1), freq="15min")[:-1]
+            df_gen = pd.DataFrame({"Date": dates.strftime("%d.%m.%Y %H:%M")})
+            st.dataframe(df_gen)
+            st.text_area("Copier", df_gen.to_csv(index=False, sep="\t", header=False), height=200)
+
+    # ---------- TRAITER INDEX JOURNALIERS ----------
+    elif action == "Traiter des index journaliers":
+        mode_index = st.radio("Traitement", ["Calculer la consommation totale", "Lisser en courbe 15 min"], horizontal=True)
+        ti = st.number_input("Coefficient TI", min_value=0.0, value=1.0, step=0.1, key="ti_index")
+        donnees = st.text_area("Colle les index ici", height=250, key="index_data")
+
+        if st.button("Traiter les index", type="primary"):
+            if donnees.strip():
+                try:
+                    lignes = []
+                    for ligne in donnees.strip().split("\n"):
+                        parties = [p.strip() for p in ligne.split("\t") if p.strip()]
+                        if len(parties) < 2:
+                            continue
+                        date_brute = parties[0]
+                        try:
+                            dt = datetime.fromisoformat(date_brute.replace("Z", "+00:00"))
+                            date_p = dt.strftime("%d.%m.%Y")
+                        except:
+                            date_p = date_brute[:10]
+                        vals = []
+                        for v in parties[1:]:
+                            vc = v.replace("\u00a0","").replace(" ","").replace("kWh","").replace(",",".").strip()
+                            try:
+                                vals.append(float(vc) * ti)
+                            except:
+                                vals.append(vc)
+                        lignes.append([date_p] + vals)
+
+                    if len(lignes) >= 2:
+                        df = pd.DataFrame(lignes)
+                        if mode_index == "Calculer la consommation totale":
+                            cols_num = df.select_dtypes(include="number").columns
+                            msg = ""
+                            for i, col in enumerate(cols_num):
+                                conso = df[col].iloc[-1] - df[col].iloc[0]
+                                msg += f"Colonne {i+1} : {conso:.2f} kWh\n"
+                            st.success(msg if msg else "Aucune colonne numérique")
+                            st.dataframe(df)
+                        else:
+                            st.info("Lissage en 15 min")
+                            # Version simplifiée : on affiche juste les données nettoyées pour l’instant
+                            st.dataframe(df)
+                            st.session_state["resultat_index"] = df
+                    else:
+                        st.warning("Au moins 2 lignes nécessaires")
+                except Exception as e:
+                    st.error(str(e))
+
+        if "resultat_index" in st.session_state:
+            st.dataframe(st.session_state["resultat_index"])
+
+with tab3:
+    st.header("Analyseur")
+    st.write("À venir")
+
+with tab4:
+    st.header("Autres")
+    st.write("À venir")

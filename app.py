@@ -96,58 +96,86 @@ with tab2:
             sauvegarder_historique("Génération 15 min", df)
             st.success(f"{len(df)} quarts d'heure générés")
 
-    elif action == "Index journaliers":
-        ti = st.number_input("Coefficient TI", value=1.0, step=0.1, key="ti_index")
-        mode = st.radio("Mode", ["Consommation totale", "Lissage 15 min"], horizontal=True)
-        data = st.text_area("Colle les index", height=180, key="data_index")
+        elif action == "Index journaliers":
+            ti = st.number_input("Coefficient TI", value=1.0, step=0.1, key="ti_index")
+            mode = st.radio("Mode", ["Consommation totale", "Lissage 15 min"], horizontal=True)
+            data = st.text_area("Colle les index", height=180, key="data_index")
+
         if st.button("Traiter", type="primary") and data.strip():
             rows = []
             for line in data.strip().splitlines():
-                parts = [p for p in line.replace("\t", " ").replace("(DST)", "").split() if p]
-                if len(parts) >= 2:
-                    d = parts[0][:10]
-                    nums = []
-                    for v in parts[1:]:
-                        c = v.replace("kWh", "").replace("kvarh", "").replace(",", ".").strip()
-                        try:
-                            nums.append(float(c) * ti)
-                        except:
-                            pass
-                    if nums:
-                        rows.append([d] + nums)
+                cleaned = line.replace("\t", " ").replace("(DST)", "").replace("(CET)", "")
+                parts = [p.strip() for p in cleaned.split() if p.strip()]
+                if len(parts) < 2:
+                    continue
+                # Date (on prend le premier élément)
+                d = parts[0]
+                nums = []
+                for v in parts[1:]:
+                    c = (v.replace("kWh", "")
+                          .replace("kvarh", "")
+                          .replace(",", ".")
+                          .strip())
+                    try:
+                        nums.append(float(c) * ti)
+                    except:
+                        pass
+                if nums:
+                    rows.append([d] + nums)
+
             if len(rows) >= 2:
                 df = pd.DataFrame(rows)
                 df.columns = ["Date"] + [f"C{i}" for i in range(1, df.shape[1])]
+
                 if mode == "Consommation totale":
                     msg = ""
                     for col in df.columns[1:]:
                         if pd.api.types.is_numeric_dtype(df[col]):
-                            msg += f"{col} : {df[col].iloc[-1] - df[col].iloc[0]:.2f}\n"
+                            conso = df[col].iloc[-1] - df[col].iloc[0]
+                            msg += f"{col} : {conso:.2f}\n"
                     st.success(msg)
                     st.dataframe(df)
-                    sauvegarder_historique("Consommation index", df)
-                else:
-                    st.info("Lissage 15 min (version simplifiée)")
-                    st.dataframe(df)
-                    sauvegarder_historique("Index traités", df)
-            else:
-                st.warning("Pas assez de données valides")
+                    sauvegarder_historique("Consommation totale", df)
 
-# ==================== HISTORIQUE ====================
-with tab3:
-    st.header("Historique")
-    if not st.session_state.historique:
-        st.info("Aucun historique pour le moment")
-    else:
-        for i, item in enumerate(st.session_state.historique):
-            with st.expander(f"{item['date']} - {item['nom']}"):
-                dfh = item["df"]
-                st.dataframe(dfh)
-                numeric = dfh.select_dtypes(include="number").columns
-                if len(numeric) > 0:
-                    import plotly.express as px
-                    fig = px.line(dfh, y=numeric[0], title="Évolution", markers=True)
-                    st.plotly_chart(fig, use_container_width=True)
+                else:  # Lissage 15 min
+                    res = []
+                    for i in range(len(df) - 1):
+                        try:
+                            # Essaie plusieurs formats de date
+                            date_str = str(df.iloc[i, 0])
+                            for fmt in ("%d.%m.%Y", "%d.%m.%Y %H:%M", "%Y-%m-%d"):
+                                try:
+                                    start = datetime.strptime(date_str[:10], fmt)
+                                    break
+                                except:
+                                    continue
+                            else:
+                                continue
+
+                            for col in df.columns[1:]:
+                                if pd.api.types.is_numeric_dtype(df[col]):
+                                    conso_jour = df[col].iloc[i + 1] - df[col].iloc[i]
+                                    pas = conso_jour / 96.0
+                                    for q in range(96):
+                                        moment = start + timedelta(minutes=15 * q)
+                                        res.append([
+                                            moment.strftime("%d.%m.%Y %H:%M"),
+                                            col,
+                                            round(pas, 4)
+                                        ])
+                        except:
+                            continue
+
+                    if res:
+                        dfr = pd.DataFrame(res, columns=["Date", "Colonne", "Valeur_15min"])
+                        st.dataframe(dfr)
+                        st.text_area("Copier", dfr.to_csv(index=False, sep="\t"), height=150)
+                        sauvegarder_historique("Lissage 15 min", dfr)
+                        st.success(f"{len(dfr)} points générés")
+                    else:
+                        st.warning("Impossible de générer la courbe. Vérifie le format des dates.")
+            else:
+                st.warning("Pas assez de lignes valides")
 
 with tab4:
     st.header("Analyseur")

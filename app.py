@@ -136,23 +136,18 @@ with tab2:
 # ==================== HISTORIQUE ====================
 with tab3:
     st.header("Historique")
-    hist = charger_historique()
-    if hist.empty:
-        st.info("Aucun historique")
+    if not st.session_state.historique:
+        st.info("Aucun historique pour le moment")
     else:
-        for _, r in hist.iterrows():
-            with st.expander(f"{r['date']} - {r['nom']}"):
-                conn = sqlite3.connect("historique.db")
-                d = pd.read_sql_query("SELECT donnees FROM historique WHERE id=?", conn, params=(int(r["id"]),))
-                conn.close()
-                if not d.empty:
-                    dfh = pd.read_csv(StringIO(d.iloc[0, 0]))
-                    st.dataframe(dfh)
-                    numeric = dfh.select_dtypes(include="number").columns
-                    if len(numeric) > 0:
-                        import plotly.express as px
-                        fig = px.line(dfh, y=numeric[0], title="Évolution", markers=True)
-                        st.plotly_chart(fig, use_container_width=True)
+        for i, item in enumerate(st.session_state.historique):
+            with st.expander(f"{item['date']} - {item['nom']}"):
+                dfh = item["df"]
+                st.dataframe(dfh)
+                numeric = dfh.select_dtypes(include="number").columns
+                if len(numeric) > 0:
+                    import plotly.express as px
+                    fig = px.line(dfh, y=numeric[0], title="Évolution", markers=True)
+                    st.plotly_chart(fig, use_container_width=True)
 
 with tab4:
     st.header("Analyseur")

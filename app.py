@@ -1,3 +1,5 @@
+from mimetypes import inited
+
 import streamlit as st
 import pandas as pd
 from io import BytesIO, StringIO
@@ -8,35 +10,18 @@ st.set_page_config(page_title="Data Manager", layout="wide", page_icon="⚡")
 st.title("⚡ Data Manager")
 st.caption("Outil pour traiter index et courbes de charge")
 
-def init_db():
-    conn = sqlite3.connect("historique.db")
-    c = conn.cursor()
-    c.execute("CREATE TABLE IF NOT EXISTS historique (id INTEGER PRIMARY KEY AUTOINCREMENT, nom TEXT, date TEXT, donnees TEXT)")
-    conn.commit()
-    conn.close()
+if "historique" not in st.session_state:
+    st.session_state.historique = []
 
 def sauvegarder_historique(nom, df):
-    try:
-        conn = sqlite3.connect("historique.db")
-        c = conn.cursor()
-        c.execute("INSERT INTO historique (nom, date, donnees) VALUES (?, ?, ?)",
-                  (nom, datetime.now().strftime("%d.%m.%Y %H:%M"), df.to_csv(index=False)))
-        c.execute("DELETE FROM historique WHERE id NOT IN (SELECT id FROM historique ORDER BY id DESC LIMIT 10)")
-        conn.commit()
-        conn.close()
-    except:
-        pass
+    st.session_state.historique.insert(0, {
+        "nom": nom,
+        "date": datetime.now().strftime("%d.%m.%Y %H:%M"),
+        "df": df
+    })
+    st.session_state.historique = st.session_state.historique[:10]
 
-def charger_historique():
-    try:
-        conn = sqlite3.connect("historique.db")
-        df = pd.read_sql_query("SELECT id, nom, date FROM historique ORDER BY id DESC", conn)
-        conn.close()
-        return df
-    except:
-        return pd.DataFrame()
-
-init_db()
+inited()
 
 tab1, tab2, tab3, tab4 = st.tabs(["Indextrad", "DataTranslate", "Historique", "Analyseur"])
 
@@ -164,6 +149,11 @@ with tab3:
                 if not d.empty:
                     dfh = pd.read_csv(StringIO(d.iloc[0, 0]))
                     st.dataframe(dfh)
+                    numeric = dfh.select_dtypes(include="number").columns
+                    if len(numeric) > 0:
+                        import plotly.express as px
+                        fig = px.line(dfh, y=numeric[0], title="Évolution", markers=True)
+                        st.plotly_chart(fig, use_container_width=True)
 
 with tab4:
     st.header("Analyseur")

@@ -21,7 +21,6 @@ def sauvegarder_historique(nom, df):
     })
     st.session_state.historique = st.session_state.historique[:10]
 
-inited()
 
 tab1, tab2, tab3, tab4 = st.tabs(["Indextrad", "DataTranslate", "Historique", "Analyseur"])
 

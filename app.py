@@ -96,10 +96,10 @@ with tab2:
             sauvegarder_historique("Génération 15 min", df)
             st.success(f"{len(df)} quarts d'heure générés")
 
-        elif action == "Index journaliers":
-            ti = st.number_input("Coefficient TI", value=1.0, step=0.1, key="ti_index")
-            mode = st.radio("Mode", ["Consommation totale", "Lissage 15 min"], horizontal=True)
-            data = st.text_area("Colle les index", height=180, key="data_index")
+    elif action == "Index journaliers":
+        ti = st.number_input("Coefficient TI", value=1.0, step=0.1, key="ti_index")
+        mode = st.radio("Mode", ["Consommation totale", "Lissage 15 min"], horizontal=True)
+        data = st.text_area("Colle les index", height=180, key="data_index")
 
         if st.button("Traiter", type="primary") and data.strip():
             rows = []

@@ -29,22 +29,22 @@ if st.session_state.page == "Accueil":
 
     col1, col2, col3, col4 = st.columns(4)
     with col1:
-        st.image(r"C:\Users\Romain Trolliet\Desktop\dev\images\indextrad.jpg", use_container_width=True)
+        st.image("images/indextrad.jpg", use_container_width=True)
         if st.button("Indextrad", use_container_width=True):
             st.session_state.page = "Indextrad"
             st.rerun()
     with col2:
-        st.image(r"C:\Users\Romain Trolliet\Desktop\dev\images\datatranslate.jpg", use_container_width=True)
+        st.image("images/datatranslate.jpg", use_container_width=True)
         if st.button("DataTranslate", use_container_width=True):
             st.session_state.page = "DataTranslate"
             st.rerun()
     with col3:
-        st.image(r"C:\Users\Romain Trolliet\Desktop\dev\images\historique.jpg", use_container_width=True)
+        st.image("images/historique.jpg", use_container_width=True)
         if st.button("Historique", use_container_width=True):
             st.session_state.page = "Historique"
             st.rerun()
     with col4:
-        st.image(r"C:\Users\Romain Trolliet\Desktop\dev\images\analyseur.jpg", use_container_width=True)
+        st.image("images/analyseur.jpg", use_container_width=True)
         if st.button("Analyseur", use_container_width=True):
             st.session_state.page = "Analyseur"
             st.rerun()

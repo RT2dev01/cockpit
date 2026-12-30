@@ -1,0 +1,52 @@
+[server]
+enableStaticServing = true
+
+[theme]
+font = "Barlow"
+headingFont = "Barlow Semi Condensed"
+headingFontSizes = ["2.4rem", "1.7rem", "1.35rem"]
+headingFontWeights = [600, 600, 600]
+baseRadius = "6px"
+
+[[theme.fontFaces]]
+family = "Barlow"
+url = "app/static/barlow-latin-400-normal.woff2"
+weight = 400
+
+[[theme.fontFaces]]
+family = "Barlow"
+url = "app/static/barlow-latin-500-normal.woff2"
+weight = 500
+
+[[theme.fontFaces]]
+family = "Barlow"
+url = "app/static/barlow-latin-600-normal.woff2"
+weight = 600
+
+[[theme.fontFaces]]
+family = "Barlow Semi Condensed"
+url = "app/static/barlow-semi-condensed-latin-500-normal.woff2"
+weight = 500
+
+[[theme.fontFaces]]
+family = "Barlow Semi Condensed"
+url = "app/static/barlow-semi-condensed-latin-600-normal.woff2"
+weight = 600
+
+[theme.dark]
+primaryColor = "#257de0"
+backgroundColor = "#0f1a24"
+secondaryBackgroundColor = "#1a2835"
+textColor = "#e8eef3"
+borderColor = "#2b3b4a"
+grayTextColor = "#9fb0be"
+dataframeHeaderBackgroundColor = "#1a2835"
+
+[theme.light]
+primaryColor = "#1b64be"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#eef3f7"
+textColor = "#14222e"
+borderColor = "#d3dde5"
+grayTextColor = "#566775"
+dataframeHeaderBackgroundColor = "#eef3f7"

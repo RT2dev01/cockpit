@@ -4,7 +4,6 @@ from io import BytesIO
 from pathlib import Path
 
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
@@ -159,10 +158,10 @@ def consommation_index(valeurs, reperes, nom):
                 faux = None
             if faux is not None:
                 v, repere = points.pop(faux)
-                alertes.append(f"{nom} : relevé {v:g} ({repere}) incohérent avec ses voisins, ignoré. À vérifier.")
+                alertes.append(f"{nom} : relevé {v:.12g} ({repere}) incohérent avec ses voisins, ignoré. À vérifier.")
                 i = max(1, faux)
                 continue
-            alertes.append(f"{nom} : l'index passe de {points[i - 1][0]:g} à {points[i][0]:g} ({points[i][1]}), traité "
+            alertes.append(f"{nom} : l'index passe de {points[i - 1][0]:.12g} à {points[i][0]:.12g} ({points[i][1]}), traité "
                            "comme un changement de compteur. La consommation entre ces deux relevés est inconnue "
                            "et compte pour 0.")
         i += 1
@@ -378,7 +377,7 @@ def plus_fortes_pointes(df, n=10):
 
 def alleger(df, pas, maximum=4000):
     """Réduit le nombre de points tracés en gardant le min et le max de chaque tranche, et coupe la ligne aux trous."""
-    trous = df.loc[df["Moment"].diff() > pd.Timedelta(minutes=pas * 1.5), "Moment"]
+    trous = df.loc[df["Moment"].diff() > pd.Timedelta(minutes=pas * 1.5), "Moment"] if pas else []
     if len(df) > maximum:
         tranche = df.groupby(df.index // -(-len(df) // (maximum // 2)))["kW"]
         df = df.loc[sorted(set(tranche.idxmin()) | set(tranche.idxmax()))]
@@ -400,8 +399,26 @@ def export_analyse(resume, mensuel, pointes, courbe):
 
 
 # ---------------------------------------------------------------- Interface
+STYLE = """<style>
+.block-container {max-width: 1240px; padding-top: 4.5rem; padding-bottom: 4rem}
+/* Chiffres clés : étroits, alignés, jamais coupés */
+[data-testid="stMetricValue"], [data-testid="stMetricValue"] * {
+    font-family: "Barlow Semi Condensed", sans-serif; font-weight: 600; font-variant-numeric: tabular-nums;
+    white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere}
+[data-testid="stMetricValue"] {font-size: 1.9rem; line-height: 1.2}
+/* Vignettes de l'accueil : bandeau large au lieu d'un grand carré */
+.st-key-accueil [data-testid="stImage"] img {height: 150px; object-fit: cover; border-radius: 4px}
+@media (max-width: 640px) {.st-key-accueil [data-testid="stImage"] img {height: 220px}}
+.st-key-accueil h3 {padding-bottom: 0}
+.part {display: flex; gap: 2px; height: 14px; margin-bottom: .5rem}
+.part div:first-child {border-radius: 4px 0 0 4px}
+.part div:last-child {border-radius: 0 4px 4px 0}
+.legende {display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem 1.5rem; font-size: .95rem}
+.legende i {display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: .45rem}
+</style>"""
+
+
 def initialiser():
-    st.session_state.setdefault("page", "Accueil")
     st.session_state.setdefault("historique", [])
     st.session_state.setdefault("compteur", 0)
     st.session_state.setdefault("resultats", {})
@@ -417,9 +434,38 @@ def enregistrer(cle, nom, df, message, alertes=(), copie=False):
     st.session_state.compteur += 1
 
 
+def entete(titre, description):
+    st.title(titre, anchor=False)
+    st.markdown(f":gray[{description}]")
+
+
+def energie(x, reference=None):
+    """kWh, ou MWh à partir de 10'000 kWh (reference : même unité pour plusieurs chiffres liés)."""
+    return f"{fmt(x / 1000, 2)} MWh" if abs(x if reference is None else reference) >= 10000 else f"{fmt(x, 1)} kWh"
+
+
+def barre_hp_hc(hp, hc):
+    """Répartition jour / nuit : orange = heures pleines, bleu = heures creuses, partout dans l'app."""
+    total = hp + hc
+    if hp < 0 or hc < 0 or total <= 0:
+        return
+    c, p = couleurs(), hp / total * 100
+    st.html(f'''<div class="part"><div style="width:{p:.2f}%;background:{c["hp"]}"></div>
+        <div style="width:{100 - p:.2f}%;background:{c["hc"]}"></div></div>
+        <div class="legende"><span><i style="background:{c["hp"]}"></i>Heures pleines {p:.0f} %</span>
+        <span><i style="background:{c["hc"]}"></i>Heures creuses {100 - p:.0f} %</span></div>''')
+
+
+def tableau(df, decimales=1):
+    """Petit tableau avec séparateur de milliers suisse."""
+    nombres = list(df.select_dtypes("number").columns)
+    st.dataframe(df.style.format({n: lambda v: fmt(v, decimales) for n in nombres}), hide_index=True,
+                 height=35 * (min(len(df), 24) + 1) + 3)
+
+
 def montrer_alertes(alertes, titre="Points à vérifier"):
     if alertes:
-        with st.expander(f"⚠️ {titre} ({len(alertes)})", expanded=True):
+        with st.expander(f"{titre} ({len(alertes)})", expanded=True, icon=":material/warning:"):
             st.text("\n".join(alertes[:100]))
 
 
@@ -427,18 +473,33 @@ def boutons_telechargement(df, cle):
     """Les fichiers sont créés au clic (fonctions), pas à chaque affichage de la page.
     on_click="ignore" est nécessaire : recharger la page au clic supprimerait le fichier avant son envoi."""
     c1, c2 = st.columns(2)
-    c1.download_button("⬇️ CSV", lambda: df.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"),
-                       f"{cle}.csv", "text/csv", key=f"csv_{cle}", on_click="ignore")
-    c2.download_button("⬇️ Excel", lambda: vers_excel(df), f"{cle}.xlsx", key=f"xlsx_{cle}", on_click="ignore")
+    c1.download_button("Télécharger en CSV", lambda: df.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"),
+                       f"{cle}.csv", "text/csv", key=f"csv_{cle}", on_click="ignore",
+                       icon=":material/download:", width="stretch")
+    c2.download_button("Télécharger en Excel", lambda: vers_excel(df), f"{cle}.xlsx", key=f"xlsx_{cle}",
+                       on_click="ignore", icon=":material/download:", width="stretch")
 
 
 def afficher_resultat(cle):
     r = st.session_state.resultats.get(cle)
     if not r:
         return
-    st.success(r["message"])
+    df = r["df"]
+    st.subheader("Résultat", anchor=False)
+    if list(df.columns) == ["HP", "HC"]:
+        hp, hc = df.iloc[0]
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Heures pleines", f"{fmt(hp, 2)} kWh")
+        c2.metric("Heures creuses", f"{fmt(hc, 2)} kWh")
+        c3.metric("Total", f"{fmt(hp + hc, 2)} kWh")
+        barre_hp_hc(hp, hc)
+    else:
+        st.success(r["message"], icon=":material/check:")
     montrer_alertes(r["alertes"])
-    st.dataframe(r["df"])
+    if "Consommation" in df.columns:
+        tableau(df, 3)
+    elif list(df.columns) != ["HP", "HC"]:
+        st.dataframe(df, hide_index=True)
     if r["copie"]:
         st.text_area("Copier", r["df"].to_csv(index=False, sep="\t", decimal=","), height=150)
     boutons_telechargement(r["df"], cle)
@@ -449,25 +510,46 @@ def vider(cle_texte, cle_resultat):
     st.session_state.resultats.pop(cle_resultat, None)
 
 
-def aller(page):
-    st.session_state.page = page
+SECTIONS = {  # titre : (icône, description)
+    "Indextrad": (":material/speed:", "Consommation HP et HC à partir des relevés d'index."),
+    "DataTranslate": (":material/transform:", "Nettoyer des données et lisser des index en 15 min."),
+    "Analyseur": (":material/monitoring:", "Pointe, talon, répartition et profil d'une courbe de charge."),
+    "Historique": (":material/history:", "Retrouver et télécharger les derniers traitements."),
+}
+
+
+def creer_pages():
+    fonctions = {"Indextrad": page_indextrad, "DataTranslate": page_datatranslate,
+                 "Analyseur": page_analyseur, "Historique": page_historique}
+    return {"Accueil": st.Page(page_accueil, title="Accueil", icon=":material/home:", default=True),
+            **{nom: st.Page(f, title=nom, icon=SECTIONS[nom][0], url_path=nom.lower())
+               for nom, f in fonctions.items()}}
 
 
 def page_accueil():
-    st.title("⚡ Data Manager")
-    st.caption("Choisis une section")
-    st.metric("Traitements effectués", st.session_state.compteur)
-    pages = ["Indextrad", "DataTranslate", "Historique", "Analyseur"]
-    for colonne, page in zip(st.columns(4), pages):
-        with colonne:
-            image = Path(__file__).parent / "images" / f"{page.lower()}.jpg"
-            if image.exists():
-                st.image(str(image), width="stretch")
-            st.button(page, width="stretch", on_click=aller, args=(page,))
+    entete("Data Manager", "Traite tes index énergétiques et analyse tes courbes de charge.")
+    with st.container(key="accueil"):
+        for colonne, (nom, (_, description)) in zip(st.columns(4), SECTIONS.items()):
+            with colonne.container(border=True, height="stretch"):
+                image = Path(__file__).parent / "images" / f"{nom.lower()}.jpg"
+                if image.exists():
+                    st.image(str(image), width="stretch")
+                st.subheader(nom, anchor=False)
+                st.markdown(f":gray[{description}]")
+                if st.button("Ouvrir", key=f"ouvrir_{nom}", width="stretch"):
+                    st.switch_page(creer_pages()[nom])
+    st.subheader("Derniers traitements", anchor=False)
+    if st.session_state.historique:
+        st.dataframe(pd.DataFrame([{"Date": h["date"], "Traitement": h["nom"], "Lignes": len(h["df"])}
+                                   for h in st.session_state.historique[:5]]), hide_index=True)
+        n = st.session_state.compteur
+        st.caption(f"{n} traitement{'s' if n > 1 else ''} depuis l'ouverture de la page.")
+    else:
+        st.caption("Rien pour l'instant. Commence par Indextrad ou DataTranslate.")
 
 
 def page_indextrad():
-    st.header("Indextrad")
+    entete("Indextrad", SECTIONS["Indextrad"][1])
     mode = st.radio("Mode", ["Fichier", "Saisie manuelle"], horizontal=True)
     ti = st.number_input("Coefficient TI", min_value=0.0001, value=1.0, step=0.1, key="ti_indextrad")
     if mode == "Fichier":
@@ -496,13 +578,11 @@ def page_indextrad():
 
 
 def page_datatranslate():
-    st.header("DataTranslate")
+    entete("DataTranslate", SECTIONS["DataTranslate"][1])
     action = st.radio("Action", ["Nettoyer", "Générer 15 min", "Index journaliers"], horizontal=True)
-    st.divider()
-
     if action == "Nettoyer":
         ti = st.number_input("Coefficient TI", value=1.0, step=0.1, key="ti_clean")
-        st.button("Reset zone", on_click=vider, args=("data_clean", "nettoyage"))
+        st.button("Vider la zone", on_click=vider, args=("data_clean", "nettoyage"))
         data = st.text_area("Colle tes données", height=160, key="data_clean")
         if st.button("Traiter", type="primary") and data.strip():
             st.session_state.resultats.pop("nettoyage", None)
@@ -539,7 +619,7 @@ def page_datatranslate():
             with st.expander("Paramètres avancés de lissage"):
                 profil = st.selectbox("Profil", PROFILS)
         cle = "conso" if mode == "Consommation totale" else "lissage"
-        st.button("Reset zone", on_click=vider, args=("data_index", cle))
+        st.button("Vider la zone", on_click=vider, args=("data_index", cle))
         data = st.text_area("Colle les index (date puis valeurs)", height=160, key="data_index")
         if st.button("Traiter", type="primary") and data.strip():
             st.session_state.resultats.pop(cle, None)
@@ -564,22 +644,47 @@ def page_datatranslate():
         afficher_resultat(cle)
 
 
+def graphe_historique(df, cle):
+    c = couleurs()
+    if "Consommation" in df.columns:
+        fig = go.Figure(go.Bar(x=df["Colonne"], y=df["Consommation"], marker_color=c["courbe"], width=.4,
+                               hovertemplate="%{x} : %{y:,.1f}<extra></extra>"))
+        return afficher_figure(fig, c, None, cle)
+    if "Valeur_15min" in df.columns:
+        series = [(nom, d["Date"], d["Valeur_15min"]) for nom, d in df.groupby("Colonne")]
+    else:
+        series = [(nom, df["Date"], df[nom]) for nom in df.columns if re.fullmatch(r"C\d+", nom)]
+    if not series:
+        return None
+    teintes = [c["courbe"], c["autre"], c["hp"], c["hc"]]
+    fig = go.Figure()
+    for (nom, dates, valeurs), teinte in zip(series, teintes):
+        d = pd.DataFrame({"Moment": dates_texte(dates.astype(str)), "kW": valeurs}).reset_index(drop=True)
+        d = alleger(d, 15 if "Valeur_15min" in df.columns else None)
+        fig.add_scatter(x=d["Moment"], y=d["kW"], mode="lines", name=nom, line=dict(color=teinte, width=1.5),
+                        hovertemplate="%{x|%d.%m.%Y %H:%M}<br>%{y:,.3f}")
+    axe_dates(fig)
+    fig.update_layout(showlegend=len(series) > 1)
+    afficher_figure(fig, c, None, cle)
+    if len(series) > len(teintes):
+        st.caption(f"Graphique limité aux {len(teintes)} premières colonnes sur {len(series)}.")
+
+
 def page_historique():
-    st.header("Historique")
-    st.caption("10 derniers traitements. Effacé si tu fermes ou recharges la page : télécharge ce que tu gardes.")
+    entete("Historique", "Les 10 derniers traitements. Tout s'efface si tu fermes ou recharges la page : "
+                         "télécharge ce que tu veux garder.")
     if not st.session_state.historique:
-        st.info("Aucun historique")
-    for i, item in enumerate(st.session_state.historique):
-        with st.expander(f"{item['date']} - {item['nom']}"):
-            df = item["df"]
-            st.dataframe(df)
-            y = next((c for c in ("Valeur_15min", "Consommation", "C1") if c in df.columns), None)
-            if y:
-                x = "Date" if "Date" in df.columns else "Colonne"
-                trace = px.bar if y == "Consommation" else px.line
-                fig = trace(df, x=x, y=y, color="Colonne" if "Valeur_15min" in df.columns else None)
-                st.plotly_chart(fig, key=f"graphe_{i}")
-            boutons_telechargement(df, f"historique_{i}")
+        st.info("Aucun traitement pour l'instant. Commence par Indextrad ou DataTranslate.", icon=":material/history:")
+        return
+    noms = [f"{h['date']} - {h['nom']} (#{i + 1})" for i, h in enumerate(st.session_state.historique)]
+    i = noms.index(st.selectbox("Traitement", noms))
+    df = st.session_state.historique[i]["df"]
+    graphe_historique(df, f"graphe_{i}")
+    if "Consommation" in df.columns or list(df.columns) == ["HP", "HC"]:
+        tableau(df, 3)
+    else:
+        st.dataframe(df, hide_index=True)
+    boutons_telechargement(df, f"historique_{i}")
 
 
 def fmt(valeur, decimales=0):
@@ -588,19 +693,24 @@ def fmt(valeur, decimales=0):
 
 
 def couleurs():
+    """Orange = heures pleines, bleu = heures creuses, vert = puissance."""
     if st.context.theme.type == "light":
-        return {"hp": "#257de0", "hc": "#00b894", "autre": "#f47230", "texte": "#666666", "grille": "#e6e6e6",
+        return {"hp": "#f47230", "hc": "#257de0", "courbe": "#00b894", "autre": "#6a4ce2", "texte": "#14222e",
+                "fond": "#ffffff", "grille": "#e1e8ed",
                 "echelle": ["#cce3fd", "#84b9f3", "#338ced", "#1b64be", "#0e3d7e"]}
-    return {"hp": "#338ced", "hc": "#00a888", "autre": "#e76624", "texte": "#9c9c9c", "grille": "#333333",
+    return {"hp": "#e76624", "hc": "#338ced", "courbe": "#00a888", "autre": "#9887ef", "texte": "#e8eef3",
+            "fond": "#0f1a24", "grille": "#253442",
             "echelle": ["#0e3d7e", "#1b64be", "#338ced", "#84b9f3", "#cce3fd"]}
 
 
-def afficher_figure(fig, c, unite_y):
-    fig.update_layout(height=420, margin=dict(l=10, r=10, t=30, b=10), separators=".'", bargap=.3,
-                      legend=dict(orientation="h", y=1.1, x=0, title=None), hoverlabel_namelength=-1)
+def afficher_figure(fig, c, unite_y, cle=None):
+    fig.update_layout(height=420, margin=dict(l=10, r=10, t=30, b=10), separators=".'", bargap=.35, barcornerradius=3,
+                      font=dict(family="Barlow, sans-serif", size=14),
+                      legend=dict(orientation="h", y=1.1, x=0, title=None, traceorder="normal"),
+                      hoverlabel=dict(namelength=-1))
     fig.update_xaxes(title=None, showgrid=False)
     fig.update_yaxes(title=unite_y, gridcolor=c["grille"], zeroline=False)
-    st.plotly_chart(fig, width="stretch", config={"displaylogo": False})
+    st.plotly_chart(fig, width="stretch", config={"displaylogo": False, "displayModeBar": False}, key=cle)
 
 
 def axe_dates(fig):
@@ -613,10 +723,11 @@ def axe_dates(fig):
 def graphe_courbe(df, pas, r, c):
     trace = alleger(df, pas)
     fig = go.Figure(go.Scattergl(x=trace["Moment"].dt.tz_localize(None), y=trace["kW"], mode="lines",
-                                 line=dict(color=c["hp"], width=1.5), name="Puissance",
+                                 line=dict(color=c["courbe"], width=1.5), name="Puissance",
                                  hovertemplate="%{x|%d.%m.%Y %H:%M}<br>%{y:,.2f} kW<extra></extra>"))
     fig.add_scatter(x=[r["date_pointe"].tz_localize(None)], y=[r["pointe"]], mode="markers+text",
-                    marker=dict(size=10, color=c["autre"]), text=[f"{fmt(r['pointe'], 1)} kW"],
+                    marker=dict(size=11, color=c["texte"], line=dict(color=c["fond"], width=2)),
+                    text=[f"{fmt(r['pointe'], 1)} kW"],
                     textposition="top center", hoverinfo="skip")
     fig.update_layout(showlegend=False)
     fig.update_yaxes(range=[min(0, df["kW"].min() * 1.1), r["pointe"] * 1.15])
@@ -643,7 +754,7 @@ def graphe_profil(df, c):
     local = df["Moment"].dt
     heure = local.strftime("%H:%M")
     fig = go.Figure()
-    for nom, masque, couleur in (("Lundi à vendredi", local.dayofweek < 5, c["hp"]),
+    for nom, masque, couleur in (("Lundi à vendredi", local.dayofweek < 5, c["courbe"]),
                                  ("Samedi et dimanche", local.dayofweek >= 5, c["autre"])):
         if masque.any():
             profil = df[masque].groupby(heure[masque])["kW"].mean()
@@ -672,7 +783,7 @@ def graphe_bilan(df, mensuel, c):
 def graphe_monotone(df, c):
     q = pd.Series([i / 500 for i in range(501)])
     fig = go.Figure(go.Scatter(x=q * 100, y=df["kW"].quantile(1 - q), mode="lines",
-                               line=dict(color=c["hp"], width=2),
+                               line=dict(color=c["courbe"], width=2),
                                hovertemplate="%{x:.1f} % du temps au-dessus de %{y:,.2f} kW<extra></extra>"))
     fig.update_xaxes(ticksuffix=" %")
     fig.update_yaxes(rangemode="tozero")
@@ -686,7 +797,7 @@ def deviner(colonnes, motif, defaut=0):
 
 
 def page_analyseur():
-    st.header("Analyseur de courbe de charge")
+    entete("Analyseur de courbe de charge", SECTIONS["Analyseur"][1])
     sources = {f"{h['date']} - {h['nom']} (#{i + 1})": h["df"]
                for i, h in enumerate(st.session_state.historique) if "Valeur_15min" in h["df"].columns}
     choix = st.radio("Source", ["Historique (lissage)", "Fichier"], horizontal=True, index=0 if sources else 1)
@@ -701,7 +812,7 @@ def page_analyseur():
             return
     elif sources:
         df = sources[st.selectbox("Traitement", list(sources))]
-        st.caption("ℹ️ Courbe estimée par lissage : pointe, talon et profil viennent du profil choisi, "
+        st.caption(":material/info: Courbe estimée par lissage : pointe, talon et profil viennent du profil choisi, "
                    "pas d'une mesure.")
     else:
         st.info("Fais d'abord un lissage 15 min, ou importe un fichier.")
@@ -714,7 +825,7 @@ def page_analyseur():
 
     # ---- Réglages : devinés, modifiables
     colonnes = list(df.columns)
-    with st.expander("Réglages"):
+    with st.expander("Réglages", icon=":material/tune:"):
         g1, g2, g3 = st.columns(3)
         col_date = g1.selectbox("Colonne date", colonnes, index=deviner(colonnes, "date|horodat|time|temps"))
         candidates = [x for x in colonnes if x not in (col_date, "Fuseau", "Colonne")]
@@ -760,30 +871,26 @@ def page_analyseur():
     mensuel, pointes = bilan(data, "M", prix), plus_fortes_pointes(data)
 
     # ---- Chiffres clés
-    def part(x):
-        return f"{x / r['total']:.0%} du total" if r["total"] else None
-
-    def energie(x):
-        return f"{fmt(x / 1000, 2)} MWh" if r["total"] >= 10000 else f"{fmt(x, 1)} kWh"
-
-    ligne1, ligne2 = st.columns(4), st.columns(4)
+    ligne1 = st.columns(4)
     ligne1[0].metric("Consommation", energie(r["total"]))
-    ligne1[1].metric("Pointe", f"{fmt(r['pointe'], 1)} kW", f"{r['date_pointe']:{FORMAT_DATE}}",
-                     delta_color="off", delta_arrow="off")
-    ligne1[2].metric("Heures pleines", energie(r["hp"]), part(r["hp"]), delta_color="off", delta_arrow="off")
-    ligne1[3].metric("Heures creuses", energie(r["hc"]), part(r["hc"]), delta_color="off", delta_arrow="off")
-    ligne2[0].metric("Puissance moyenne", f"{fmt(r['moyenne'], 1)} kW")
-    ligne2[1].metric("Talon", f"{fmt(r['talon'], 1)} kW",
-                     help="Puissance dépassée 95 % du temps : ce qui tourne en permanence.")
-    ligne2[2].metric("Facteur de charge", f"{r['facteur']:.0%}",
-                     help="Puissance moyenne ÷ pointe. Bas = pointes marquées.")
+    ligne1[1].metric("Heures pleines", energie(r["hp"], r["total"]))
+    ligne1[2].metric("Heures creuses", energie(r["hc"], r["total"]))
     if any(prix):
-        ligne2[3].metric("Coût estimé", f"{fmt(mensuel['Coût (CHF)'].sum())} CHF",
+        ligne1[3].metric("Coût estimé", f"{fmt(mensuel['Coût (CHF)'].sum())} CHF",
                          help="Énergie HP et HC + pointe de chaque mois. Un mois entamé compte une pointe entière.")
     else:
-        ligne2[3].metric("Durée d'utilisation", f"{fmt(r['heures'])} h",
+        ligne1[3].metric("Durée d'utilisation", f"{fmt(r['heures'])} h",
                          help="Consommation ÷ pointe, sur la période affichée.")
-    st.caption(f"{fmt(len(data))} points de {pas:g} min, soit {fmt(r['duree_h'] / 24, 1)} jours de données.")
+    barre_hp_hc(r["hp"], r["hc"])
+    ligne2 = st.columns(4)
+    ligne2[0].metric("Pointe", f"{fmt(r['pointe'], 1)} kW", help=f"Atteinte le {r['date_pointe']:{FORMAT_DATE}}")
+    ligne2[1].metric("Puissance moyenne", f"{fmt(r['moyenne'], 1)} kW")
+    ligne2[2].metric("Talon", f"{fmt(r['talon'], 1)} kW",
+                     help="Puissance dépassée 95 % du temps : ce qui tourne en permanence.")
+    ligne2[3].metric("Facteur de charge", f"{r['facteur'] * 100:.0f} %",
+                     help="Puissance moyenne ÷ pointe. Bas = pointes marquées.")
+    st.caption(f"{fmt(len(data))} points de {pas:g} min, soit {fmt(r['duree_h'] / 24, 1)} jours de données. "
+               f"Pointe atteinte le {r['date_pointe']:{FORMAT_DATE}}.")
     montrer_alertes(alertes)
 
     # ---- Un seul graphique calculé à la fois
@@ -801,11 +908,13 @@ def page_analyseur():
     else:
         graphe_carte(data, c)
 
-    t1, t2 = st.columns(2)
-    t1.subheader("Par mois")
-    t1.dataframe(mensuel.round(1), hide_index=True)
-    t2.subheader("10 plus fortes pointes")
-    t2.dataframe(pointes.round(1), hide_index=True)
+    t1, t2 = st.columns([3, 2])
+    with t1:
+        st.subheader("Par mois", anchor=False)
+        tableau(mensuel)
+    with t2:
+        st.subheader("10 plus fortes pointes", anchor=False)
+        tableau(pointes)
 
     if st.button("Préparer l'export Excel"):
         resume = pd.DataFrame([
@@ -816,22 +925,15 @@ def page_analyseur():
             *[("À vérifier", a) for a in alertes]], columns=["Indicateur", "Valeur"])
         export = data.assign(Date=data["Moment"].dt.strftime(FORMAT_DATE), Fuseau=data["Moment"].dt.strftime("%Z"),
                              Tarif=data["HP"].map({True: "HP", False: "HC"}))
-        st.download_button("⬇️ Télécharger l'analyse", on_click="ignore", file_name="analyse_courbe.xlsx",
-                           data=export_analyse(resume, mensuel, pointes, export[["Date", "Fuseau", "kWh", "kW", "Tarif"]]))
+        st.download_button("Télécharger l'analyse", icon=":material/download:", on_click="ignore",
+                           file_name="analyse_courbe.xlsx", data=export_analyse(resume, mensuel, pointes, export[["Date", "Fuseau", "kWh", "kW", "Tarif"]]))
 
 
 def main():
     st.set_page_config(page_title="Data Manager", layout="wide", page_icon="⚡")
     initialiser()
-    page = st.session_state.page
-    if page == "Accueil":
-        page_accueil()
-        return
-    st.button("← Retour à l'accueil", on_click=aller, args=("Accueil",))
-    compteur = st.sidebar.empty()
-    {"Indextrad": page_indextrad, "DataTranslate": page_datatranslate,
-     "Historique": page_historique, "Analyseur": page_analyseur}[page]()
-    compteur.metric("Traitements effectués", st.session_state.compteur)  # après les calculs
+    st.html(STYLE)
+    st.navigation(list(creer_pages().values()), position="top").run()
 
 
 if __name__ == "__main__":

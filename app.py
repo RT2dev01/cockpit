@@ -410,6 +410,8 @@ STYLE = """<style>
 .st-key-accueil [data-testid="stImage"] img {height: 150px; object-fit: cover; border-radius: 4px}
 @media (max-width: 640px) {.st-key-accueil [data-testid="stImage"] img {height: 220px}}
 .st-key-accueil h3 {padding-bottom: 0}
+/* Boutons "Ouvrir" toujours en bas des cartes, donc alignés */
+.st-key-accueil [class*="st-key-ouvrir_"] {margin-top: auto}
 .part {display: flex; gap: 2px; height: 14px; margin-bottom: .5rem}
 .part div:first-child {border-radius: 4px 0 0 4px}
 .part div:last-child {border-radius: 0 4px 4px 0}

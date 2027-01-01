@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -20,12 +21,57 @@ FORMATS_COURBE = ("%d.%m.%Y %H:%M", "%d.%m.%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%
 FUSEAUX_FIXES = {"Heure d'hiver toute l'année (UTC+1)": "Etc/GMT-1", "UTC": "UTC"}
 
 
+# ---------------------------------------------------------------- Fluides et unités
+# unité : (facteur vers l'unité de base, est-ce une puissance ou un débit ?)
+ENERGIE = {"kWh": (1, False), "MWh": (1000, False), "Wh": (.001, False),
+           "kW": (1, True), "MW": (1000, True), "W": (.001, True)}
+VOLUME = {"m³": (1, False), "L": (.001, False), "m³/h": (1, True), "L/h": (.001, True), "L/min": (.06, True)}
+CHALEUR = {**ENERGIE, "GJ": (1000 / 3.6, False)}
+# conversion : unité de base qu'on peut transformer en kWh avec un coefficient
+FLUIDES = {
+    "Électricité": {"icone": ":material/bolt:", "base": "kWh", "unites": ENERGIE, "teinte": "courbe"},
+    "Gaz": {"icone": ":material/local_fire_department:", "base": "m³", "teinte": "hp", "conversion": True,
+            "unites": {"m³": (1, False), "m³/h": (1, True), **ENERGIE}},
+    "Eau": {"icone": ":material/water_drop:", "base": "m³", "unites": VOLUME, "teinte": "hc"},
+    "Chaleur": {"icone": ":material/thermostat:", "base": "kWh", "unites": CHALEUR, "teinte": "hp"},
+    "Froid": {"icone": ":material/ac_unit:", "base": "kWh", "unites": CHALEUR, "teinte": "hc"},
+    "Mazout": {"icone": ":material/oil_barrel:", "base": "L", "teinte": "hp", "conversion": True,
+               "unites": {"L": (1, False), "m³": (1000, False), "L/h": (1, True)}},
+    "Air comprimé": {"icone": ":material/air:", "base": "Nm³", "teinte": "courbe",
+                     "unites": {"Nm³": (1, False), "Nm³/h": (1, True)}},
+    "Autre": {"icone": ":material/category:", "base": "unité", "teinte": "courbe",
+              "unites": {"unité": (1, False), "unité/h": (1, True)}},
+}
+
+
+def debit_de(q):
+    """Unité de puissance ou de débit qui correspond à une quantité : kWh -> kW, m³ -> m³/h."""
+    return "kW" if q == "kWh" else f"{q}/h"
+
+
+def unite_de_base(fluide, unite):
+    """Gaz saisi en kWh : on reste en kWh. Sinon, l'unité de base du fluide."""
+    return "kWh" if unite in CHALEUR else FLUIDES[fluide]["base"]
+
+
+def motif_unite(unite):
+    """Unité tolérée à côté d'un nombre. Une autre unité que celle choisie est refusée, pas ignorée."""
+    motif = re.escape(unite).replace("m³", "m[³3]")
+    return rf"(?<![A-Za-z])(?:{motif}{'|kvarh' if unite == 'kWh' else ''})(?![\w/])"
+
+
+def decimales(x):
+    """Assez de chiffres pour les petits débits d'eau, sans surcharger les grands nombres."""
+    x = abs(x)
+    return 1 if x >= 100 or x == 0 else 2 if x >= 1 else 3
+
+
 # ---------------------------------------------------------------- Lecture des données
-def nombre(valeur):
-    """Accepte 1'234,5 / 1 234,5 / 1.234,5 / 1234.5 / 12 kWh. Lève ValueError sinon."""
+def nombre(valeur, unite="kWh"):
+    """Accepte 1'234,5 / 1 234,5 / 1.234,5 / 1234.5 / 12 kWh (si unite = kWh). Lève ValueError sinon."""
     if isinstance(valeur, (int, float)) and not pd.isna(valeur):
         return float(valeur)
-    texte = re.sub(r"(?i)kvarh|kwh|['’\s]", "", str(valeur))
+    texte = re.sub(r"['’\s]", "", re.sub(motif_unite(unite), "", str(valeur), flags=re.I))
     if "," in texte and "." in texte:
         millier = "." if texte.rfind(",") > texte.rfind(".") else ","
         texte = texte.replace(millier, "")
@@ -64,7 +110,7 @@ def localiser(naive, ete=None, deja_vues=None):
         raise ValueError(f"heure inexistante (passage à l'heure d'été) : {naive:{FORMAT_DATE}}")
 
 
-def analyser_texte(texte, ti=1.0):
+def analyser_texte(texte, ti=1.0, unite="kWh"):
     """Retourne (tableau avec Horodatage, Date, C1..Cn ; liste des lignes rejetées)."""
     lignes, rejets, vues, largeur = [], [], set(), None
     for no, ligne in enumerate(texte.splitlines(), 1):
@@ -76,10 +122,10 @@ def analyser_texte(texte, ti=1.0):
             m = MOTIF_DATE.match(propre)
             if not m:
                 raise ValueError("pas de date en début de ligne (en-tête ?)")
-            reste = re.sub(r"(?i)\b(kwh|kvarh)\b", "", propre[m.end():]).strip(" \t;")
+            reste = re.sub(motif_unite(unite), "", propre[m.end():], flags=re.I).strip(" \t;")
             # Avec tabulations ou ";", les espaces sont des séparateurs de milliers
             separateur = r"\s*[\t;]\s*" if re.search(r"[\t;]", reste) else r"\s+"
-            valeurs = [nombre(v) * ti for v in re.split(separateur, reste) if v.strip()]
+            valeurs = [nombre(v, unite) * ti for v in re.split(separateur, reste) if v.strip()]
             if not valeurs:
                 raise ValueError("aucune valeur")
             if largeur and len(valeurs) != largeur:
@@ -169,13 +215,13 @@ def consommation_index(valeurs, reperes, nom):
     return total, alertes
 
 
-def consommation_totale(df):
+def consommation_totale(df, unite="kWh"):
     lignes, alertes = [], []
     for col in [c for c in df.columns if c not in ("Horodatage", "Date")]:
         total, notes = consommation_index(df[col].tolist(), df["Date"].tolist(), col)
-        lignes.append([col, df[col].iloc[0], df[col].iloc[-1], round(total, 3)])
+        lignes.append([col, df[col].iloc[0], df[col].iloc[-1], round(total, 6), unite])
         alertes += notes
-    return pd.DataFrame(lignes, columns=["Colonne", "Début", "Fin", "Consommation"]), alertes
+    return pd.DataFrame(lignes, columns=["Colonne", "Début", "Fin", "Consommation", "Unité"]), alertes
 
 
 def lire_fichier(f):
@@ -187,11 +233,19 @@ def lire_fichier(f):
     return df
 
 
-def calculer_indextrad(df, ti):
-    manquantes = [c for c in ("Index HP", "Index HC") if c not in df.columns]
+def calculer_indextrad(df, ti, colonnes=("Index HP", "Index HC"), unite="kWh"):
+    """Retourne ({colonne: (premier index, dernier index, consommation)}, alertes)."""
+    df = df.copy()
+    if colonnes == ("Index",) and "Index" not in df.columns:
+        # Un seul index : on accepte un autre nom s'il n'y a pas d'ambiguïté
+        autres = [c for c in df.columns if "date" not in c.lower()]
+        proches = [c for c in autres if "index" in c.lower()] or autres
+        if len(proches) == 1:
+            df = df.rename(columns={proches[0]: "Index"})
+    manquantes = [c for c in colonnes if c not in df.columns]
     if manquantes:
         raise ValueError(f"Colonne(s) absente(s) : {', '.join(manquantes)}. Trouvées : {', '.join(df.columns)}")
-    df = df.dropna(subset=["Index HP", "Index HC"], how="all").copy()
+    df = df.dropna(subset=list(colonnes), how="all").copy()
     if len(df) < 2:
         raise ValueError("Il faut au moins deux relevés.")
     alertes = []
@@ -206,15 +260,15 @@ def calculer_indextrad(df, ti):
     else:
         alertes.append("Pas de colonne Date : l'ordre du fichier a été conservé.")
     resultat = {}
-    for col in ("Index HP", "Index HC"):
+    for col in colonnes:
         valeurs = []
         for no, v in zip(df.index, df[col]):
             try:
-                valeurs.append(nombre(v))
+                valeurs.append(nombre(v, unite))
             except ValueError:
                 raise ValueError(f"{col}, ligne {no + 2} : valeur illisible ({v!r})")
         total, notes = consommation_index(valeurs, [f"ligne {no + 2}" for no in df.index], col)
-        resultat[col[-2:]] = total * ti
+        resultat[col] = (valeurs[0] * ti, valeurs[-1] * ti, total * ti)
         alertes += notes
     return resultat, alertes
 
@@ -275,17 +329,17 @@ def lire_moments(serie, fuseau, base):
     return moments, []
 
 
-def lire_nombres(serie):
+def lire_nombres(serie, unite="kWh"):
     """Version rapide de nombre() pour une colonne. Vide ou illisible -> NaN."""
     if pd.api.types.is_numeric_dtype(serie):
         return serie.astype(float)
     textes = serie.astype("object").where(serie.notna(), "").astype(str)
-    textes = textes.str.replace(r"(?i)k?varh|k?wh?\b|['’\s]", "", regex=True)
+    textes = textes.str.replace(motif_unite(unite), "", regex=True, flags=re.I).str.replace(r"['’\s]", "", regex=True)
     mixtes = textes.str.contains(",", regex=False) & textes.str.contains(".", regex=False)
     valeurs = pd.to_numeric(textes.str.replace(",", ".", regex=False), errors="coerce").astype(float)
     for i in textes.index[mixtes]:
         try:
-            valeurs[i] = nombre(textes[i])
+            valeurs[i] = nombre(textes[i], unite)
         except ValueError:
             pass
     return valeurs
@@ -299,11 +353,11 @@ def lire_fichier_cache(nom, contenu):
 
 
 @st.cache_data(show_spinner="Préparation de la courbe…", max_entries=20)
-def preparer_courbe(dates, valeurs, fuseau, unite, fin_intervalle, base):
-    """Retourne (courbe triée : Moment, kWh, kW ; pas en minutes ; alertes)."""
+def preparer_courbe(dates, valeurs, fuseau, unite, facteur, est_debit, fin_intervalle, base):
+    """Retourne (courbe triée : Moment, q = quantité, p = puissance ou débit horaire ; pas en minutes ; alertes)."""
     dates, valeurs = dates.reset_index(drop=True), valeurs.reset_index(drop=True)
     moments, alertes = lire_moments(dates, None if fuseau is None else fuseau.reset_index(drop=True), base)
-    v = lire_nombres(valeurs)
+    v = lire_nombres(valeurs, unite)
     vides = valeurs.isna() | valeurs.astype(str).str.strip().eq("")
     for nb, texte in ((int((moments.isna()).sum()), "date(s) illisible(s) ou inexistante(s), ligne(s) ignorée(s)"),
                       (int((vides & moments.notna()).sum()), "valeur(s) vide(s), ignorée(s) et non comptée(s) comme 0"),
@@ -323,20 +377,19 @@ def preparer_courbe(dates, valeurs, fuseau, unite, fin_intervalle, base):
     pas = float(ecarts.mode().iloc[0])
     manquants = int((ecarts[ecarts > pas] / pas - 1).round().sum())
     if manquants:
-        alertes.append(f"{manquants} point(s) manquant(s) : l'énergie totale est sous-estimée d'autant")
+        alertes.append(f"{manquants} point(s) manquant(s) : la consommation totale est sous-estimée d'autant")
     if (ecarts < pas).any():
-        alertes.append(f"Pas de temps irrégulier : {pas:g} min retenu pour convertir en kW")
+        alertes.append(f"Pas de temps irrégulier : {pas:g} min retenu pour calculer la puissance ou le débit")
     if pas > 60:
-        alertes.append("Pas de temps supérieur à 1 h : pointe et heures pleines/creuses ne sont pas fiables")
+        alertes.append("Pas de temps supérieur à 1 h : la pointe et le profil horaire ne sont pas fiables")
     if (df["v"] < 0).any():
-        alertes.append(f"{int((df['v'] < 0).sum())} valeur(s) négative(s) : injection ou erreur ?")
+        alertes.append(f"{int((df['v'] < 0).sum())} valeur(s) négative(s) : injection, retour ou erreur ?")
 
     if fin_intervalle:
         df["Moment"] -= pd.Timedelta(minutes=pas)
-    v = df.pop("v") / (1000 if unite in ("Wh", "W") else 1)
-    puissance = unite in ("kW", "W")
-    df["kWh"] = v * pas / 60 if puissance else v
-    df["kW"] = v if puissance else v * 60 / pas
+    v = df.pop("v") * facteur
+    df["q"] = v * pas / 60 if est_debit else v
+    df["p"] = v if est_debit else v * 60 / pas
     return df, pas, alertes
 
 
@@ -345,45 +398,60 @@ def masque_hp(moments, heure_debut, heure_fin, jours_hc):
 
 
 def indicateurs(df, pas):
-    """df : Moment, kWh, kW, HP (booléen)."""
-    total, pointe, moyenne = df["kWh"].sum(), df["kW"].max(), df["kW"].mean()
-    hp = df.loc[df["HP"], "kWh"].sum()
-    return {"total": total, "pointe": pointe, "date_pointe": df.loc[df["kW"].idxmax(), "Moment"],
-            "moyenne": moyenne, "talon": df["kW"].quantile(.05), "hp": hp, "hc": total - hp,
+    """df : Moment, q (quantité), p (puissance ou débit), HP (booléen)."""
+    total, pointe, moyenne = df["q"].sum(), df["p"].max(), df["p"].mean()
+    hp, duree_h = df.loc[df["HP"], "q"].sum(), len(df) * pas / 60
+    return {"total": total, "pointe": pointe, "date_pointe": df.loc[df["p"].idxmax(), "Moment"],
+            "moyenne": moyenne, "talon": df["p"].quantile(.05), "hp": hp, "hc": total - hp,
             "facteur": moyenne / pointe if pointe > 0 else 0, "heures": total / pointe if pointe > 0 else 0,
-            "duree_h": len(df) * pas / 60}
+            "duree_h": duree_h, "par_jour": total / duree_h * 24}
 
 
-def bilan(df, periode, prix=(0, 0, 0)):
-    """Totaux par jour ("D") ou par mois ("M"). prix : ct/kWh HP, ct/kWh HC, CHF/kW de pointe mensuelle."""
+def bilan(df, periode, q, tarifs, prix=(0, 0, 0)):
+    """Totaux par jour ("D") ou par mois ("M"). prix en CHF : par unité HP, par unité HC, par kW de pointe mensuelle.
+    Sans double tarif, tout est compté au premier prix."""
     cle = df["Moment"].dt.tz_localize(None).dt.to_period(periode)
-    d = df.assign(hp=df["kWh"].where(df["HP"], 0), hc=df["kWh"].where(~df["HP"], 0))
-    res = d.groupby(cle).agg(HP=("hp", "sum"), HC=("hc", "sum"), Total=("kWh", "sum"), Pointe=("kW", "max"))
-    res.columns = ["HP (kWh)", "HC (kWh)", "Total (kWh)", "Pointe (kW)"]
+    d = df.assign(hp=df["q"].where(df["HP"], 0), hc=df["q"].where(~df["HP"], 0))
+    res = d.groupby(cle).agg(HP=("hp", "sum"), HC=("hc", "sum"), Total=("q", "sum"), Pointe=("p", "max"))
+    res.columns = [f"HP ({q})", f"HC ({q})", f"Total ({q})", f"Pointe ({debit_de(q)})"]
     if periode == "M" and any(prix):
-        res["Coût (CHF)"] = ((res["HP (kWh)"] * prix[0] + res["HC (kWh)"] * prix[1]) / 100
-                             + res["Pointe (kW)"] * prix[2])
+        res["Coût (CHF)"] = res.iloc[:, 0] * prix[0] + res.iloc[:, 1] * prix[1] + res.iloc[:, 3] * prix[2]
+    if not tarifs:
+        res = res.iloc[:, 2:]
     res.index = res.index.strftime("%d.%m.%Y" if periode == "D" else "%m.%Y")
     return res.rename_axis("Jour" if periode == "D" else "Mois").reset_index()
 
 
-def plus_fortes_pointes(df, n=10):
+def plus_fortes_pointes(df, p):
     """Une pointe par jour, pour ne pas lister dix quarts d'heure voisins."""
-    top = df.loc[df.groupby(df["Moment"].dt.date)["kW"].idxmax()].nlargest(n, "kW")
+    top = df.loc[df.groupby(df["Moment"].dt.date)["p"].idxmax()].nlargest(10, "p")
     jours = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
     return pd.DataFrame({"Date": top["Moment"].dt.strftime(FORMAT_DATE),
-                         "Jour": [jours[j] for j in top["Moment"].dt.dayofweek], "Puissance (kW)": top["kW"]})
+                         "Jour": [jours[j] for j in top["Moment"].dt.dayofweek], f"Pointe ({p})": top["p"]})
+
+
+def ecoulement_continu(df, pas):
+    """Plus longue suite de jours complets où l'eau ne s'arrête jamais : (nombre de jours, premier jour)."""
+    jours = df.groupby(df["Moment"].dt.date)["p"].agg(["min", "size"])
+    complet = (jours["min"] > 0) & (jours["size"] >= 23 * 60 / pas)
+    meilleur, suite, avant = (0, None), 0, None
+    for jour, ok in complet.items():
+        suite = (suite + 1 if avant and jour - avant == timedelta(days=1) else 1) if ok else 0
+        if suite > meilleur[0]:
+            meilleur = (suite, jour - timedelta(days=suite - 1))
+        avant = jour
+    return meilleur
 
 
 def alleger(df, pas, maximum=4000):
     """Réduit le nombre de points tracés en gardant le min et le max de chaque tranche, et coupe la ligne aux trous."""
     trous = df.loc[df["Moment"].diff() > pd.Timedelta(minutes=pas * 1.5), "Moment"] if pas else []
     if len(df) > maximum:
-        tranche = df.groupby(df.index // -(-len(df) // (maximum // 2)))["kW"]
+        tranche = df.groupby(df.index // -(-len(df) // (maximum // 2)))["p"]
         df = df.loc[sorted(set(tranche.idxmin()) | set(tranche.idxmax()))]
     if len(trous):
-        vides = pd.DataFrame({"Moment": trous - pd.Timedelta(minutes=pas / 2), "kW": float("nan")})
-        df = pd.concat([df[["Moment", "kW"]], vides]).sort_values("Moment")
+        vides = pd.DataFrame({"Moment": trous - pd.Timedelta(minutes=pas / 2), "p": float("nan")})
+        df = pd.concat([df[["Moment", "p"]], vides]).sort_values("Moment")
     return df
 
 
@@ -424,16 +492,89 @@ def initialiser():
     st.session_state.setdefault("historique", [])
     st.session_state.setdefault("compteur", 0)
     st.session_state.setdefault("resultats", {})
+    st.session_state.setdefault("fluide", "Électricité")
+    st.session_state.setdefault("unite_autre", "unité")
 
 
-def enregistrer(cle, nom, df, message, alertes=(), copie=False):
+def enregistrer(cle, nom, df, message, alertes=(), copie=False, fluide=None, unite=None):
     """Garde le résultat à l'écran (même après un téléchargement) et l'ajoute à l'historique."""
     st.session_state.resultats[cle] = {"df": df, "message": message, "alertes": list(alertes),
-                                       "copie": copie}
-    st.session_state.historique.insert(0, {"nom": nom, "df": df.copy(),
+                                       "copie": copie, "unite": unite}
+    st.session_state.historique.insert(0, {"nom": nom, "df": df.copy(), "fluide": fluide, "unite": unite,
                                            "date": f"{pd.Timestamp.now(tz=TZ):{FORMAT_DATE}}"})
     del st.session_state.historique[10:]
     st.session_state.compteur += 1
+
+
+def nom_traitement(i, h):
+    return f"{h['date']} - {h['nom']}{' - ' + h['fluide'] if h['fluide'] else ''} (#{i + 1})"
+
+
+def nom_fichier(*morceaux):
+    """nettoyage, Électricité -> nettoyage_electricite"""
+    texte = unicodedata.normalize("NFKD", "_".join(m for m in morceaux if m)).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "_", texte.lower()).strip("_")
+
+
+def garder_fluide():
+    if st.session_state._fluide:  # re-cliquer sur le fluide actif le désélectionne : on l'ignore
+        st.session_state.fluide = st.session_state._fluide
+
+
+def garder_unite():
+    st.session_state.unite_autre = st.session_state._unite_autre.strip() or "unité"
+
+
+def choisir_fluide():
+    """Le choix suit d'une page à l'autre."""
+    st.session_state._fluide = st.session_state.fluide
+    st.pills("Fluide", list(FLUIDES), key="_fluide", on_change=garder_fluide,
+             format_func=lambda f: f"{FLUIDES[f]['icone']} {f}")
+    return st.session_state.fluide
+
+
+def choisir_unite(fluide, cle, debits=False, imposee=None, nom_colonne="", avertir=None):
+    """Unité des données + conversion éventuelle. Retourne (unité lue, facteur, est un débit, unité du résultat)."""
+    infos = FLUIDES[fluide]
+    if fluide == "Autre" and not imposee:
+        st.session_state._unite_autre = st.session_state.unite_autre
+        st.text_input("Nom de l'unité", key="_unite_autre", on_change=garder_unite, placeholder="kg, pièces, bouteilles…")
+        u = st.session_state.unite_autre
+        infos = {"unites": {u: (1, False), f"{u}/h": (1, True)}}
+    unites = [u for u, (_, debit) in infos["unites"].items() if debits or not debit]
+    if imposee:
+        unite, facteur, debit, resultat = imposee, 1, False, imposee
+    else:
+        texte = re.sub(r"m3", "m³", nom_colonne, flags=re.I).replace("_", " ")
+
+        def presentes(liste):
+            return [u for u in liste if re.search(rf"(?<![A-Za-z³]){re.escape(u)}(?![\w³/])", texte, re.I)]
+
+        trouvees = presentes(unites)
+        depart = max(trouvees, key=len) if trouvees else unites[0]
+        ailleurs = presentes({u for infos_f in FLUIDES.values() for u in infos_f["unites"]})
+        if ailleurs and not trouvees and fluide != "Autre":
+            avertir.warning(f"La colonne « {nom_colonne} » semble être en {max(ailleurs, key=len)}, une unité que "
+                            f"« {fluide} » n'utilise pas. Vérifie le fluide.")
+        unite = st.selectbox("Unité des données", unites, index=unites.index(depart),
+                             key=f"unite_{cle}_{fluide}_{nom_colonne}") if len(unites) > 1 else unites[0]
+        facteur, debit = infos["unites"][unite]
+        resultat = unite_de_base(fluide, unite) if fluide != "Autre" else unites[0]
+    if infos.get("conversion") and resultat != "kWh":
+        coef = st.number_input(f"Conversion en kWh (kWh par {resultat})", min_value=0.0, step=.1, format="%.3f",
+                               key=f"conversion_{cle}_{fluide}",
+                               help=f"Coefficient indiqué sur ta facture. 0 = rester en {resultat}.")
+        if coef:
+            facteur, resultat = facteur * coef, "kWh"
+    return unite, facteur, debit, resultat
+
+
+def choisir_coefficient(fluide, cle):
+    if fluide == "Électricité":
+        return st.number_input("Coefficient TI", min_value=0.0001, value=1.0, step=0.1, key=f"ti_{cle}")
+    return st.number_input("Coefficient du compteur", min_value=0.0001, value=1.0, step=0.1, format="%.4f",
+                           key=f"coef_{cle}", help="1 si l'index se lit directement. Sinon, valeur d'une unité "
+                                                   "de l'index, par exemple 10 ou 0.01.")
 
 
 def entete(titre, description):
@@ -441,9 +582,12 @@ def entete(titre, description):
     st.markdown(f":gray[{description}]")
 
 
-def energie(x, reference=None):
-    """kWh, ou MWh à partir de 10'000 kWh (reference : même unité pour plusieurs chiffres liés)."""
-    return f"{fmt(x / 1000, 2)} MWh" if abs(x if reference is None else reference) >= 10000 else f"{fmt(x, 1)} kWh"
+def quantite(x, q, reference=None):
+    """12'345 kWh -> 12.35 MWh, 3.2 m³ -> 3.20 m³ (reference : même échelle pour plusieurs chiffres liés)."""
+    ref = abs(x if reference is None else reference)
+    if q == "kWh" and ref >= 10000:
+        return f"{fmt(x / 1000, 2)} MWh"
+    return f"{fmt(x, decimales(ref))} {q}"
 
 
 def barre_hp_hc(hp, hc):
@@ -458,11 +602,10 @@ def barre_hp_hc(hp, hc):
         <span><i style="background:{c["hc"]}"></i>Heures creuses {100 - p:.0f} %</span></div>''')
 
 
-def tableau(df, decimales=1):
+def tableau(df):
     """Petit tableau avec séparateur de milliers suisse."""
-    nombres = list(df.select_dtypes("number").columns)
-    st.dataframe(df.style.format({n: lambda v: fmt(v, decimales) for n in nombres}), hide_index=True,
-                 height=35 * (min(len(df), 24) + 1) + 3)
+    formats = {n: (lambda v, d=decimales(df[n].abs().max()): fmt(v, d)) for n in df.select_dtypes("number").columns}
+    st.dataframe(df.style.format(formats), hide_index=True, height=35 * (min(len(df), 24) + 1) + 3)
 
 
 def montrer_alertes(alertes, titre="Points à vérifier"):
@@ -471,14 +614,14 @@ def montrer_alertes(alertes, titre="Points à vérifier"):
             st.text("\n".join(alertes[:100]))
 
 
-def boutons_telechargement(df, cle):
+def boutons_telechargement(df, cle, fichier):
     """Les fichiers sont créés au clic (fonctions), pas à chaque affichage de la page.
     on_click="ignore" est nécessaire : recharger la page au clic supprimerait le fichier avant son envoi."""
     c1, c2 = st.columns(2)
     c1.download_button("Télécharger en CSV", lambda: df.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"),
-                       f"{cle}.csv", "text/csv", key=f"csv_{cle}", on_click="ignore",
+                       f"{fichier}.csv", "text/csv", key=f"csv_{cle}", on_click="ignore",
                        icon=":material/download:", width="stretch")
-    c2.download_button("Télécharger en Excel", lambda: vers_excel(df), f"{cle}.xlsx", key=f"xlsx_{cle}",
+    c2.download_button("Télécharger en Excel", lambda: vers_excel(df), f"{fichier}.xlsx", key=f"xlsx_{cle}",
                        on_click="ignore", icon=":material/download:", width="stretch")
 
 
@@ -486,25 +629,28 @@ def afficher_resultat(cle):
     r = st.session_state.resultats.get(cle)
     if not r:
         return
-    df = r["df"]
+    df, q = r["df"], r["unite"]
     st.subheader("Résultat", anchor=False)
     if list(df.columns) == ["HP", "HC"]:
         hp, hc = df.iloc[0]
         c1, c2, c3 = st.columns(3)
-        c1.metric("Heures pleines", f"{fmt(hp, 2)} kWh")
-        c2.metric("Heures creuses", f"{fmt(hc, 2)} kWh")
-        c3.metric("Total", f"{fmt(hp + hc, 2)} kWh")
+        c1.metric("Heures pleines", f"{fmt(hp, 2)} {q}")
+        c2.metric("Heures creuses", f"{fmt(hc, 2)} {q}")
+        c3.metric("Total", f"{fmt(hp + hc, 2)} {q}")
         barre_hp_hc(hp, hc)
     else:
+        if "Consommation" in df.columns and len(df) == 1:
+            x = df["Consommation"].iloc[0]
+            st.metric("Consommation", f"{fmt(x, max(2, decimales(x)))} {q}")
         st.success(r["message"], icon=":material/check:")
     montrer_alertes(r["alertes"])
     if "Consommation" in df.columns:
-        tableau(df, 3)
+        tableau(df)
     elif list(df.columns) != ["HP", "HC"]:
         st.dataframe(df, hide_index=True)
     if r["copie"]:
-        st.text_area("Copier", r["df"].to_csv(index=False, sep="\t", decimal=","), height=150)
-    boutons_telechargement(r["df"], cle)
+        st.text_area("Copier", df.to_csv(index=False, sep="\t", decimal=","), height=150)
+    boutons_telechargement(df, cle, nom_fichier(cle, q))
 
 
 def vider(cle_texte, cle_resultat):
@@ -513,9 +659,9 @@ def vider(cle_texte, cle_resultat):
 
 
 SECTIONS = {  # titre : (icône, description)
-    "Indextrad": (":material/speed:", "Consommation HP et HC à partir des relevés d'index."),
+    "Indextrad": (":material/speed:", "Consommation entre des relevés de compteur."),
     "DataTranslate": (":material/transform:", "Nettoyer des données et lisser des index en 15 min."),
-    "Analyseur": (":material/monitoring:", "Pointe, talon, répartition et profil d'une courbe de charge."),
+    "Analyseur": (":material/monitoring:", "Pointe, talon, profil et coût d'une courbe de charge."),
     "Historique": (":material/history:", "Retrouver et télécharger les derniers traitements."),
 }
 
@@ -529,7 +675,8 @@ def creer_pages():
 
 
 def page_accueil():
-    entete("Data Manager", "Traite tes index énergétiques et analyse tes courbes de charge.")
+    entete("Data Manager", "Traite tes relevés et analyse tes consommations, quel que soit le fluide.")
+    choisir_fluide()
     with st.container(key="accueil"):
         for colonne, (nom, (_, description)) in zip(st.columns(4), SECTIONS.items()):
             with colonne.container(border=True, height="stretch"):
@@ -542,7 +689,8 @@ def page_accueil():
                     st.switch_page(creer_pages()[nom])
     st.subheader("Derniers traitements", anchor=False)
     if st.session_state.historique:
-        st.dataframe(pd.DataFrame([{"Date": h["date"], "Traitement": h["nom"], "Lignes": len(h["df"])}
+        st.dataframe(pd.DataFrame([{"Date": h["date"], "Traitement": h["nom"], "Fluide": h["fluide"] or "-",
+                                    "Lignes": len(h["df"])}
                                    for h in st.session_state.historique[:5]]), hide_index=True)
         n = st.session_state.compteur
         st.caption(f"{n} traitement{'s' if n > 1 else ''} depuis l'ouverture de la page.")
@@ -552,50 +700,77 @@ def page_accueil():
 
 def page_indextrad():
     entete("Indextrad", SECTIONS["Indextrad"][1])
+    fluide = choisir_fluide()
+    double = False
+    if fluide == "Électricité":
+        double = st.radio("Compteur", ["Heures pleines / heures creuses", "Index unique"],
+                          horizontal=True).startswith("Heures")
     mode = st.radio("Mode", ["Fichier", "Saisie manuelle"], horizontal=True)
-    ti = st.number_input("Coefficient TI", min_value=0.0001, value=1.0, step=0.1, key="ti_indextrad")
+    c1, c2 = st.columns(2)
+    with c1:
+        ti = choisir_coefficient(fluide, "indextrad")
+    with c2:
+        unite, facteur, _, q = choisir_unite(fluide, "indextrad")
+    cle, k = f"indextrad_{fluide}", ti * facteur
+    colonnes = ("Index HP", "Index HC") if double else ("Index",)
+    valeurs, alertes, nom = None, [], "Indextrad"
     if mode == "Fichier":
-        f = st.file_uploader("Fichier (colonnes Index HP et Index HC)", type=["csv", "xlsx"])
+        f = st.file_uploader("Fichier (colonnes Index HP et Index HC)" if double else
+                             "Fichier (une colonne date et une colonne Index)", type=["csv", "xlsx"])
         if f and st.button("Calculer", type="primary"):
-            st.session_state.resultats.pop("indextrad", None)
+            st.session_state.resultats.pop(cle, None)
             try:
-                res, alertes = calculer_indextrad(lire_fichier(f), ti)
-                df = pd.DataFrame([res])
-                enregistrer("indextrad", "Indextrad", df,
-                            f"HP : {res['HP']:.2f} | HC : {res['HC']:.2f}", alertes)
+                valeurs, alertes = calculer_indextrad(lire_fichier(f), k, colonnes, unite)
             except Exception as e:
                 st.error(f"Fichier non traité : {e}")
     else:
+        nom = "Indextrad (saisie)"
         c1, c2 = st.columns(2)
-        hpd = c1.number_input("HP début", min_value=0.0, format="%.3f")
-        hcd = c1.number_input("HC début", min_value=0.0, format="%.3f")
-        hpf = c2.number_input("HP fin", min_value=0.0, format="%.3f")
-        hcf = c2.number_input("HC fin", min_value=0.0, format="%.3f")
+        saisies = {}
+        for col in colonnes:
+            court = col.removeprefix("Index ")
+            saisies[col] = (c1.number_input(f"{court} début", min_value=0.0, format="%.3f"),
+                            c2.number_input(f"{court} fin", min_value=0.0, format="%.3f"))
         if st.button("Calculer", type="primary"):
-            hp, hc = (hpf - hpd) * ti, (hcf - hcd) * ti
-            alertes = ["Un index de fin est inférieur à celui de début."] if min(hp, hc) < 0 else []
-            enregistrer("indextrad", "Indextrad (saisie)", pd.DataFrame([{"HP": hp, "HC": hc}]),
-                        f"HP : {hp:.2f} | HC : {hc:.2f}", alertes)
-    afficher_resultat("indextrad")
+            valeurs = {col: (a * k, b * k, (b - a) * k) for col, (a, b) in saisies.items()}
+            if any(v[2] < 0 for v in valeurs.values()):
+                alertes = ["Un index de fin est inférieur à celui de début."]
+    if valeurs:
+        if double:
+            df = pd.DataFrame([{col[-2:]: v[2] for col, v in valeurs.items()}])
+        else:
+            df = pd.DataFrame([["Index", *valeurs["Index"], q]],
+                              columns=["Colonne", "Début", "Fin", "Consommation", "Unité"])
+        enregistrer(cle, nom, df, "Calcul terminé", alertes, fluide=fluide, unite=q)
+    afficher_resultat(cle)
 
 
 def page_datatranslate():
     entete("DataTranslate", SECTIONS["DataTranslate"][1])
     action = st.radio("Action", ["Nettoyer", "Générer 15 min", "Index journaliers"], horizontal=True)
+    if action != "Générer 15 min":
+        fluide = choisir_fluide()
+        c1, c2 = st.columns(2)
+        with c1:
+            ti = choisir_coefficient(fluide, "data")
+        with c2:
+            unite, facteur, _, q = choisir_unite(fluide, "data")
+        infos = {"fluide": fluide, "unite": q}
     if action == "Nettoyer":
-        ti = st.number_input("Coefficient TI", value=1.0, step=0.1, key="ti_clean")
-        st.button("Vider la zone", on_click=vider, args=("data_clean", "nettoyage"))
+        cle = f"nettoyage_{fluide}"
+        st.button("Vider la zone", on_click=vider, args=("data_clean", cle))
         data = st.text_area("Colle tes données", height=160, key="data_clean")
         if st.button("Traiter", type="primary") and data.strip():
-            st.session_state.resultats.pop("nettoyage", None)
-            df, rejets = analyser_texte(data, ti)
+            st.session_state.resultats.pop(cle, None)
+            df, rejets = analyser_texte(data, ti * facteur, unite)
             if df.empty:
                 st.error("Aucune ligne exploitable.")
                 montrer_alertes(rejets, "Lignes rejetées")
             else:
-                df = df.drop(columns="Horodatage").round(3)
-                enregistrer("nettoyage", "Nettoyage", df, f"{len(df)} lignes traitées", rejets, copie=True)
-        afficher_resultat("nettoyage")
+                df = df.drop(columns="Horodatage").round(6)
+                enregistrer(cle, "Nettoyage", df, f"{len(df)} lignes traitées, valeurs en {q}", rejets, copie=True,
+                            **infos)
+        afficher_resultat(cle)
 
     elif action == "Générer 15 min":
         aujourd_hui = pd.Timestamp.now(tz=TZ).date()
@@ -614,60 +789,59 @@ def page_datatranslate():
         afficher_resultat("quarts")
 
     else:
-        ti = st.number_input("Coefficient TI", value=1.0, step=0.1, key="ti_index")
         mode = st.radio("Mode", ["Consommation totale", "Lissage 15 min"], horizontal=True)
         profil = "Uniforme"
         if mode == "Lissage 15 min":
             with st.expander("Paramètres avancés de lissage"):
                 profil = st.selectbox("Profil", PROFILS)
-        cle = "conso" if mode == "Consommation totale" else "lissage"
+        cle = f"{'conso' if mode == 'Consommation totale' else 'lissage'}_{fluide}"
         st.button("Vider la zone", on_click=vider, args=("data_index", cle))
         data = st.text_area("Colle les index (date puis valeurs)", height=160, key="data_index")
         if st.button("Traiter", type="primary") and data.strip():
             st.session_state.resultats.pop(cle, None)
-            df, rejets = analyser_texte(data, ti)
+            df, rejets = analyser_texte(data, ti * facteur, unite)
             try:
                 if len(df) < 2:
                     raise ValueError("Pas assez de lignes exploitables (minimum 2).")
                 df = preparer_index(df)
                 if mode == "Consommation totale":
-                    res, alertes = consommation_totale(df)
+                    res, alertes = consommation_totale(df, q)
                     enregistrer(cle, "Consommation totale", res,
-                                f"Du {df['Date'].iloc[0]} au {df['Date'].iloc[-1]}", rejets + alertes)
+                                f"Du {df['Date'].iloc[0]} au {df['Date'].iloc[-1]}", rejets + alertes, **infos)
                 else:
                     res, alertes = lisser(df, profil)
                     if res.empty:
                         raise ValueError("Aucune courbe générée. " + " ; ".join(alertes[:3]))
-                    enregistrer(cle, "Lissage 15 min", res, f"{len(res)} points générés",
-                                rejets + alertes, copie=True)
+                    enregistrer(cle, "Lissage 15 min", res, f"{len(res)} points générés, en {q} par 15 min",
+                                rejets + alertes, copie=True, **infos)
             except ValueError as e:
                 st.error(str(e))
                 montrer_alertes(rejets, "Lignes rejetées")
         afficher_resultat(cle)
 
 
-def graphe_historique(df, cle):
-    c = couleurs()
+def graphe_historique(df, cle, fluide, unite):
+    c = couleurs(fluide)
     if "Consommation" in df.columns:
         fig = go.Figure(go.Bar(x=df["Colonne"], y=df["Consommation"], marker_color=c["courbe"], width=.4,
                                hovertemplate="%{x} : %{y:,.1f}<extra></extra>"))
-        return afficher_figure(fig, c, None, cle)
+        return afficher_figure(fig, c, unite, cle)
     if "Valeur_15min" in df.columns:
         series = [(nom, d["Date"], d["Valeur_15min"]) for nom, d in df.groupby("Colonne")]
     else:
         series = [(nom, df["Date"], df[nom]) for nom in df.columns if re.fullmatch(r"C\d+", nom)]
     if not series:
         return None
-    teintes = [c["courbe"], c["autre"], c["hp"], c["hc"]]
+    teintes = list(dict.fromkeys([c["courbe"], c["autre"], c["hp"], c["hc"], c["vert"], c["violet"]]))[:4]
     fig = go.Figure()
     for (nom, dates, valeurs), teinte in zip(series, teintes):
-        d = pd.DataFrame({"Moment": dates_texte(dates.astype(str)), "kW": valeurs}).reset_index(drop=True)
+        d = pd.DataFrame({"Moment": dates_texte(dates.astype(str)), "p": valeurs}).reset_index(drop=True)
         d = alleger(d, 15 if "Valeur_15min" in df.columns else None)
-        fig.add_scatter(x=d["Moment"], y=d["kW"], mode="lines", name=nom, line=dict(color=teinte, width=1.5),
+        fig.add_scatter(x=d["Moment"], y=d["p"], mode="lines", name=nom, line=dict(color=teinte, width=1.5),
                         hovertemplate="%{x|%d.%m.%Y %H:%M}<br>%{y:,.3f}")
     axe_dates(fig)
     fig.update_layout(showlegend=len(series) > 1)
-    afficher_figure(fig, c, None, cle)
+    afficher_figure(fig, c, f"{unite} par 15 min" if "Valeur_15min" in df.columns else unite, cle)
     if len(series) > len(teintes):
         st.caption(f"Graphique limité aux {len(teintes)} premières colonnes sur {len(series)}.")
 
@@ -678,15 +852,16 @@ def page_historique():
     if not st.session_state.historique:
         st.info("Aucun traitement pour l'instant. Commence par Indextrad ou DataTranslate.", icon=":material/history:")
         return
-    noms = [f"{h['date']} - {h['nom']} (#{i + 1})" for i, h in enumerate(st.session_state.historique)]
+    noms = [nom_traitement(i, h) for i, h in enumerate(st.session_state.historique)]
     i = noms.index(st.selectbox("Traitement", noms))
-    df = st.session_state.historique[i]["df"]
-    graphe_historique(df, f"graphe_{i}")
+    h = st.session_state.historique[i]
+    df = h["df"]
+    graphe_historique(df, f"graphe_{i}", h["fluide"], h["unite"])
     if "Consommation" in df.columns or list(df.columns) == ["HP", "HC"]:
-        tableau(df, 3)
+        tableau(df)
     else:
         st.dataframe(df, hide_index=True)
-    boutons_telechargement(df, f"historique_{i}")
+    boutons_telechargement(df, f"historique_{i}", nom_fichier(h["nom"], h["fluide"], h["unite"]))
 
 
 def fmt(valeur, decimales=0):
@@ -694,15 +869,19 @@ def fmt(valeur, decimales=0):
     return f"{valeur:,.{decimales}f}".replace(",", "'")
 
 
-def couleurs():
-    """Orange = heures pleines, bleu = heures creuses, vert = puissance."""
+def couleurs(fluide=None):
+    """Orange = heures pleines, bleu = heures creuses. La courbe prend la teinte du fluide (eau bleue, gaz orange)."""
     if st.context.theme.type == "light":
-        return {"hp": "#f47230", "hc": "#257de0", "courbe": "#00b894", "autre": "#6a4ce2", "texte": "#14222e",
-                "fond": "#ffffff", "grille": "#e1e8ed",
-                "echelle": ["#cce3fd", "#84b9f3", "#338ced", "#1b64be", "#0e3d7e"]}
-    return {"hp": "#e76624", "hc": "#338ced", "courbe": "#00a888", "autre": "#9887ef", "texte": "#e8eef3",
-            "fond": "#0f1a24", "grille": "#253442",
-            "echelle": ["#0e3d7e", "#1b64be", "#338ced", "#84b9f3", "#cce3fd"]}
+        c = {"hp": "#f47230", "hc": "#257de0", "vert": "#00b894", "violet": "#6a4ce2", "texte": "#14222e",
+             "fond": "#ffffff", "grille": "#e1e8ed",
+             "echelle": ["#cce3fd", "#84b9f3", "#338ced", "#1b64be", "#0e3d7e"]}
+    else:
+        c = {"hp": "#e76624", "hc": "#338ced", "vert": "#00a888", "violet": "#9887ef", "texte": "#e8eef3",
+             "fond": "#0f1a24", "grille": "#253442",
+             "echelle": ["#0e3d7e", "#1b64be", "#338ced", "#84b9f3", "#cce3fd"]}
+    teinte = FLUIDES[fluide]["teinte"] if fluide else "courbe"
+    return {**c, "courbe": c["vert"] if teinte == "courbe" else c[teinte],
+            "autre": c["hp"] if teinte == "hc" else c["violet"]}
 
 
 def afficher_figure(fig, c, unite_y, cle=None):
@@ -722,75 +901,73 @@ def axe_dates(fig):
                                       dict(dtickrange=["M1", None], value="%m.%Y")])
 
 
-def graphe_courbe(df, pas, r, c):
+def graphe_courbe(df, pas, r, c, p):
     trace = alleger(df, pas)
-    fig = go.Figure(go.Scattergl(x=trace["Moment"].dt.tz_localize(None), y=trace["kW"], mode="lines",
-                                 line=dict(color=c["courbe"], width=1.5), name="Puissance",
-                                 hovertemplate="%{x|%d.%m.%Y %H:%M}<br>%{y:,.2f} kW<extra></extra>"))
+    fig = go.Figure(go.Scattergl(x=trace["Moment"].dt.tz_localize(None), y=trace["p"], mode="lines",
+                                 line=dict(color=c["courbe"], width=1.5), name="Courbe",
+                                 hovertemplate=f"%{{x|%d.%m.%Y %H:%M}}<br>%{{y:,.3f}} {p}<extra></extra>"))
     fig.add_scatter(x=[r["date_pointe"].tz_localize(None)], y=[r["pointe"]], mode="markers+text",
                     marker=dict(size=11, color=c["texte"], line=dict(color=c["fond"], width=2)),
-                    text=[f"{fmt(r['pointe'], 1)} kW"],
+                    text=[quantite(r["pointe"], p)],
                     textposition="top center", hoverinfo="skip")
     fig.update_layout(showlegend=False)
-    fig.update_yaxes(range=[min(0, df["kW"].min() * 1.1), r["pointe"] * 1.15])
+    fig.update_yaxes(range=[min(0, df["p"].min() * 1.1), r["pointe"] * 1.15])
     axe_dates(fig)
-    afficher_figure(fig, c, "kW")
+    afficher_figure(fig, c, p)
     if len(trace) < len(df):
         st.caption(f"{fmt(len(df))} points résumés par leurs minimums et maximums : aucune pointe n'est perdue. "
                    "Réduis la période pour voir chaque point.")
 
 
-def graphe_carte(df, c):
+def graphe_carte(df, c, p):
     local = df["Moment"].dt
-    carte = df.pivot_table(index=local.hour, columns=local.date, values="kW", aggfunc="mean")
+    carte = df.pivot_table(index=local.hour, columns=local.date, values="p", aggfunc="mean")
     fig = go.Figure(go.Heatmap(x=carte.columns, y=carte.index, z=carte.values, colorscale=c["echelle"],
-                               colorbar=dict(title="kW", thickness=12),
-                               hovertemplate="%{x|%d.%m.%Y}, %{y} h<br>%{z:,.2f} kW<extra></extra>"))
+                               colorbar=dict(title=p, thickness=12),
+                               hovertemplate=f"%{{x|%d.%m.%Y}}, %{{y}} h<br>%{{z:,.3f}} {p}<extra></extra>"))
     axe_dates(fig)
     fig.update_yaxes(autorange="reversed", dtick=3, ticksuffix=" h", showgrid=False)
     afficher_figure(fig, c, None)
-    st.caption("Puissance moyenne par heure. Une bande claire la nuit ou le week-end = consommation à questionner.")
+    st.caption("Moyenne par heure. Une consommation marquée la nuit ou le week-end mérite une vérification.")
 
 
-def graphe_profil(df, c):
+def graphe_profil(df, c, p):
     local = df["Moment"].dt
     heure = local.strftime("%H:%M")
     fig = go.Figure()
     for nom, masque, couleur in (("Lundi à vendredi", local.dayofweek < 5, c["courbe"]),
                                  ("Samedi et dimanche", local.dayofweek >= 5, c["autre"])):
         if masque.any():
-            profil = df[masque].groupby(heure[masque])["kW"].mean()
+            profil = df[masque].groupby(heure[masque])["p"].mean()
             fig.add_scatter(x=profil.index, y=profil, mode="lines", name=nom, line=dict(color=couleur, width=2),
-                            hovertemplate="%{y:,.2f} kW")
+                            hovertemplate=f"%{{y:,.3f}} {p}")
     fig.update_layout(hovermode="x unified")
     fig.update_xaxes(categoryorder="category ascending", nticks=13)
     fig.update_yaxes(rangemode="tozero")
-    afficher_figure(fig, c, "kW")
+    afficher_figure(fig, c, p)
 
 
-def graphe_bilan(df, mensuel, c):
-    if len(mensuel) > 2:
-        table = mensuel
-    else:
-        table = bilan(df, "D")
+def graphe_bilan(df, mensuel, c, q, tarifs):
+    table = mensuel if len(mensuel) > 2 else bilan(df, "D", q, tarifs)
     x = table.columns[0]
-    fig = go.Figure([go.Bar(x=table[x], y=table[f"{k} (kWh)"], name=nom, marker_color=c[k.lower()],
-                            hovertemplate="%{y:,.1f} kWh")
-                     for k, nom in (("HP", "Heures pleines"), ("HC", "Heures creuses"))])
-    fig.update_layout(barmode="stack", hovermode="x unified")
+    series = (("HP", "Heures pleines", c["hp"]), ("HC", "Heures creuses", c["hc"])) if tarifs else \
+        (("Total", "Consommation", c["courbe"]),)
+    fig = go.Figure([go.Bar(x=table[x], y=table[f"{k} ({q})"], name=nom, marker_color=couleur,
+                            hovertemplate=f"%{{y:,.2f}} {q}") for k, nom, couleur in series])
+    fig.update_layout(barmode="stack", hovermode="x unified", showlegend=tarifs)
     fig.update_xaxes(type="category")
-    afficher_figure(fig, c, "kWh")
+    afficher_figure(fig, c, q)
 
 
-def graphe_monotone(df, c):
+def graphe_monotone(df, c, p):
     q = pd.Series([i / 500 for i in range(501)])
-    fig = go.Figure(go.Scatter(x=q * 100, y=df["kW"].quantile(1 - q), mode="lines",
+    fig = go.Figure(go.Scatter(x=q * 100, y=df["p"].quantile(1 - q), mode="lines",
                                line=dict(color=c["courbe"], width=2),
-                               hovertemplate="%{x:.1f} % du temps au-dessus de %{y:,.2f} kW<extra></extra>"))
+                               hovertemplate=f"%{{x:.1f}} % du temps au-dessus de %{{y:,.3f}} {p}<extra></extra>"))
     fig.update_xaxes(ticksuffix=" %")
     fig.update_yaxes(rangemode="tozero")
-    afficher_figure(fig, c, "kW")
-    st.caption("Puissances classées de la plus haute à la plus basse. Une chute raide à gauche = pointes rares, "
+    afficher_figure(fig, c, p)
+    st.caption("Valeurs classées de la plus haute à la plus basse. Une chute raide à gauche = pointes rares, "
                "donc plus faciles à écrêter.")
 
 
@@ -800,11 +977,14 @@ def deviner(colonnes, motif, defaut=0):
 
 def page_analyseur():
     entete("Analyseur de courbe de charge", SECTIONS["Analyseur"][1])
-    sources = {f"{h['date']} - {h['nom']} (#{i + 1})": h["df"]
+    sources = {nom_traitement(i, h): h
                for i, h in enumerate(st.session_state.historique) if "Valeur_15min" in h["df"].columns}
+    imposee = None
     choix = st.radio("Source", ["Historique (lissage)", "Fichier"], horizontal=True, index=0 if sources else 1)
     if choix == "Fichier":
-        f = st.file_uploader("CSV ou Excel : une colonne date et une colonne de kWh ou de kW", type=["csv", "xlsx"])
+        fluide = choisir_fluide()
+        f = st.file_uploader("CSV ou Excel : une colonne date et une colonne de consommation, puissance ou débit",
+                             type=["csv", "xlsx"])
         if not f:
             return
         try:
@@ -813,7 +993,8 @@ def page_analyseur():
             st.error(f"Fichier illisible : {e}")
             return
     elif sources:
-        df = sources[st.selectbox("Traitement", list(sources))]
+        h = sources[st.selectbox("Traitement", list(sources))]
+        df, fluide, imposee = h["df"], h["fluide"], h["unite"]
         st.caption(":material/info: Courbe estimée par lissage : pointe, talon et profil viennent du profil choisi, "
                    "pas d'une mesure.")
     else:
@@ -825,8 +1006,11 @@ def page_analyseur():
         col = st.selectbox("Colonne", noms) if len(noms) > 1 else noms[0]
         df = df[df["Colonne"] == col]
 
+    tarifs = fluide == "Électricité"
+
     # ---- Réglages : devinés, modifiables
     colonnes = list(df.columns)
+    avertissement = st.container()
     with st.expander("Réglages", icon=":material/tune:"):
         g1, g2, g3 = st.columns(3)
         col_date = g1.selectbox("Colonne date", colonnes, index=deviner(colonnes, "date|horodat|time|temps"))
@@ -834,26 +1018,33 @@ def page_analyseur():
         if not candidates:
             st.error("Aucune colonne de valeurs.")
             return
-        col_val = g1.selectbox("Colonne valeurs", candidates, index=deviner(candidates, r"kwh|kw|valeur|conso"))
-        unites = ["kWh", "kW", "Wh", "W"]
-        nom = str(col_val).lower()
-        devinee = next((u for u in unites if re.search(rf"\b{u.lower()}\b", nom.replace("_", " "))), "kWh")
-        unite = g2.selectbox("Unité", unites, index=unites.index(devinee), key=f"unite_{col_val}")
+        col_val = g1.selectbox("Colonne valeurs", candidates,
+                                index=deviner(candidates, r"kwh|kw|valeur|conso|m3|m³|volume|d[ée]bit|litre"))
+        with g2:
+            unite, facteur, est_debit, q = choisir_unite(fluide, "analyse", True, imposee, str(col_val),
+                                                          avertissement)
+        p = debit_de(q)
         repere = g2.selectbox("L'heure indique", ["Le début de l'intervalle", "La fin de l'intervalle"])
         base = g2.selectbox("Heure du fichier", ["Automatique", "Heure suisse", *FUSEAUX_FIXES])
-        hd, hf = g3.slider("Heures pleines", 0, 24, (6, 22))
         semaine = ["Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim"]
-        jours_hc = g3.multiselect("Jours entiers en heures creuses", semaine, ["Sam", "Dim"])
+        hd, hf, jours_hc = 0, 24, []
+        if tarifs:
+            hd, hf = g3.slider("Heures pleines", 0, 24, (6, 22))
+            jours_hc = g3.multiselect("Jours entiers en heures creuses", semaine, ["Sam", "Dim"])
         st.caption("Prix (facultatif, pour estimer le coût par mois)")
         p1, p2, p3 = st.columns(3)
-        prix = (p1.number_input("HP (ct/kWh)", min_value=0.0, step=.5),
-                p2.number_input("HC (ct/kWh)", min_value=0.0, step=.5),
-                p3.number_input("Pointe mensuelle (CHF/kW)", min_value=0.0, step=.5))
+        centimes = q == "kWh"  # l'énergie se paie en ct/kWh, les volumes en CHF/m³ ou CHF/L
+        monnaie, diviseur = ("ct", 100) if centimes else ("CHF", 1)
+        prix_hp = p1.number_input(f"{'HP' if tarifs else 'Prix'} ({monnaie}/{q})", min_value=0.0, step=.5,
+                                  help="Eau potable + eaux usées." if fluide == "Eau" else None)
+        prix_hc = p2.number_input(f"HC ({monnaie}/{q})", min_value=0.0, step=.5) if tarifs else 0
+        prix_pointe = p3.number_input("Pointe mensuelle (CHF/kW)", min_value=0.0, step=.5) if p == "kW" else 0
+        prix = (prix_hp / diviseur, prix_hc / diviseur, prix_pointe)
 
     try:
         courbe, pas, alertes = preparer_courbe(df[col_date], df[col_val],
                                                df["Fuseau"] if "Fuseau" in df.columns else None,
-                                               unite, repere.startswith("La fin"), base)
+                                               unite, facteur, est_debit, repere.startswith("La fin"), base)
     except Exception as e:
         st.error(f"Analyse impossible : {e}")
         return
@@ -870,45 +1061,61 @@ def page_analyseur():
         return
     data["HP"] = masque_hp(data["Moment"], hd, hf, [semaine.index(j) for j in jours_hc])
     r = indicateurs(data, pas)
-    mensuel, pointes = bilan(data, "M", prix), plus_fortes_pointes(data)
+    mensuel, pointes = bilan(data, "M", q, tarifs, prix), plus_fortes_pointes(data, p)
+    if not imposee and not est_debit and len(courbe) > 96 and courbe["q"].is_monotonic_increasing \
+            and courbe["q"].iloc[0] < courbe["q"].iloc[-1]:
+        alertes = alertes + ["Les valeurs ne font que monter : ce sont sans doute des index de compteur, pas des "
+                             "consommations. Passe d'abord par DataTranslate > Index journaliers."]
+    if fluide == "Eau" and not imposee and pas <= 60:
+        jours, depuis = ecoulement_continu(data, pas)
+        if jours >= 3:
+            alertes = alertes + [f"L'eau n'a jamais cessé de couler pendant {jours} jours de suite, dès le "
+                                 f"{depuis:%d.%m.%Y} : fuite possible, sauf usage permanent connu."]
 
     # ---- Chiffres clés
+    utilisation = ("Durée d'utilisation", f"{fmt(r['heures'])} h", "Consommation ÷ pointe, sur la période affichée.")
     ligne1 = st.columns(4)
-    ligne1[0].metric("Consommation", energie(r["total"]))
-    ligne1[1].metric("Heures pleines", energie(r["hp"], r["total"]))
-    ligne1[2].metric("Heures creuses", energie(r["hc"], r["total"]))
+    ligne1[0].metric("Consommation", quantite(r["total"], q))
+    if tarifs:
+        ligne1[1].metric("Heures pleines", quantite(r["hp"], q, r["total"]))
+        ligne1[2].metric("Heures creuses", quantite(r["hc"], q, r["total"]))
+    else:
+        ligne1[1].metric("Moyenne par jour", quantite(r["par_jour"], q))
+        ligne1[2].metric(utilisation[0], utilisation[1], help=utilisation[2])
     if any(prix):
         ligne1[3].metric("Coût estimé", f"{fmt(mensuel['Coût (CHF)'].sum())} CHF",
-                         help="Énergie HP et HC + pointe de chaque mois. Un mois entamé compte une pointe entière.")
-    else:
-        ligne1[3].metric("Durée d'utilisation", f"{fmt(r['heures'])} h",
-                         help="Consommation ÷ pointe, sur la période affichée.")
-    barre_hp_hc(r["hp"], r["hc"])
+                         help="Consommation et, si son prix est rempli, pointe de chaque mois. "
+                              "Un mois entamé compte une pointe entière. Sans abonnement ni taxes.")
+    elif tarifs:
+        ligne1[3].metric(utilisation[0], utilisation[1], help=utilisation[2])
+    if tarifs:
+        barre_hp_hc(r["hp"], r["hc"])
     ligne2 = st.columns(4)
-    ligne2[0].metric("Pointe", f"{fmt(r['pointe'], 1)} kW", help=f"Atteinte le {r['date_pointe']:{FORMAT_DATE}}")
-    ligne2[1].metric("Puissance moyenne", f"{fmt(r['moyenne'], 1)} kW")
-    ligne2[2].metric("Talon", f"{fmt(r['talon'], 1)} kW",
-                     help="Puissance dépassée 95 % du temps : ce qui tourne en permanence.")
+    ligne2[0].metric("Pointe", quantite(r["pointe"], p), help=f"Atteinte le {r['date_pointe']:{FORMAT_DATE}}")
+    ligne2[1].metric("Puissance moyenne" if p == "kW" else "Débit moyen", quantite(r["moyenne"], p))
+    ligne2[2].metric("Talon", quantite(r["talon"], p),
+                     help="Dépassé 95 % du temps : ce qui tourne ou coule en permanence.")
     ligne2[3].metric("Facteur de charge", f"{r['facteur'] * 100:.0f} %",
-                     help="Puissance moyenne ÷ pointe. Bas = pointes marquées.")
+                     help="Moyenne ÷ pointe. Bas = pointes marquées.")
     st.caption(f"{fmt(len(data))} points de {pas:g} min, soit {fmt(r['duree_h'] / 24, 1)} jours de données. "
                f"Pointe atteinte le {r['date_pointe']:{FORMAT_DATE}}.")
     montrer_alertes(alertes)
 
     # ---- Un seul graphique calculé à la fois
-    c = couleurs()
-    vues = ["Courbe", "Carte jour × heure", "Journée type", "Répartition HP/HC", "Monotone"]
+    c = couleurs(fluide)
+    parts = "Répartition HP/HC" if tarifs else "Consommation par période"
+    vues = ["Courbe", "Carte jour × heure", "Journée type", parts, "Monotone"]
     vue = st.segmented_control("Graphique", vues, default="Courbe") or "Courbe"
     if vue == "Courbe":
-        graphe_courbe(data, pas, r, c)
+        graphe_courbe(data, pas, r, c, p)
     elif vue == "Journée type":
-        graphe_profil(data, c)
-    elif vue == "Répartition HP/HC":
-        graphe_bilan(data, mensuel, c)
+        graphe_profil(data, c, p)
+    elif vue == parts:
+        graphe_bilan(data, mensuel, c, q, tarifs)
     elif vue == "Monotone":
-        graphe_monotone(data, c)
+        graphe_monotone(data, c, p)
     else:
-        graphe_carte(data, c)
+        graphe_carte(data, c, p)
 
     t1, t2 = st.columns([3, 2])
     with t1:
@@ -919,16 +1126,22 @@ def page_analyseur():
         tableau(pointes)
 
     if st.button("Préparer l'export Excel"):
-        resume = pd.DataFrame([
-            ("Période", f"{periode[0]:%d.%m.%Y} - {periode[1]:%d.%m.%Y}"), ("Consommation (kWh)", r["total"]),
-            ("Heures pleines (kWh)", r["hp"]), ("Heures creuses (kWh)", r["hc"]), ("Pointe (kW)", r["pointe"]),
-            ("Date de la pointe", f"{r['date_pointe']:{FORMAT_DATE}}"), ("Puissance moyenne (kW)", r["moyenne"]),
-            ("Talon (kW)", r["talon"]), ("Facteur de charge", r["facteur"]), ("Durée d'utilisation (h)", r["heures"]),
-            *[("À vérifier", a) for a in alertes]], columns=["Indicateur", "Valeur"])
-        export = data.assign(Date=data["Moment"].dt.strftime(FORMAT_DATE), Fuseau=data["Moment"].dt.strftime("%Z"),
-                             Tarif=data["HP"].map({True: "HP", False: "HC"}))
+        lignes = [("Fluide", fluide), ("Période", f"{periode[0]:%d.%m.%Y} - {periode[1]:%d.%m.%Y}"),
+                  (f"Consommation ({q})", r["total"]), (f"Moyenne par jour ({q})", r["par_jour"])]
+        if tarifs:
+            lignes += [(f"Heures pleines ({q})", r["hp"]), (f"Heures creuses ({q})", r["hc"])]
+        lignes += [(f"Pointe ({p})", r["pointe"]), ("Date de la pointe", f"{r['date_pointe']:{FORMAT_DATE}}"),
+                   (f"Moyenne ({p})", r["moyenne"]), (f"Talon ({p})", r["talon"]),
+                   ("Facteur de charge", r["facteur"]), ("Durée d'utilisation (h)", r["heures"]),
+                   *[("À vérifier", a) for a in alertes]]
+        export = pd.DataFrame({"Date": data["Moment"].dt.strftime(FORMAT_DATE),
+                               "Fuseau": data["Moment"].dt.strftime("%Z"), q: data["q"], p: data["p"]})
+        if tarifs:
+            export["Tarif"] = data["HP"].map({True: "HP", False: "HC"})
         st.download_button("Télécharger l'analyse", icon=":material/download:", on_click="ignore",
-                           file_name="analyse_courbe.xlsx", data=export_analyse(resume, mensuel, pointes, export[["Date", "Fuseau", "kWh", "kW", "Tarif"]]))
+                           file_name=f"{nom_fichier('analyse', fluide)}.xlsx",
+                           data=export_analyse(pd.DataFrame(lignes, columns=["Indicateur", "Valeur"]),
+                                               mensuel, pointes, export))
 
 
 def main():

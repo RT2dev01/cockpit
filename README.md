@@ -1,4 +1,4 @@
-# Data Manager
+# Conso
 Outil pour traiter des relevés de compteurs et analyser des courbes de charge :
 électricité, gaz, eau, chaleur, froid, mazout, air comprimé, ou une autre unité.
 

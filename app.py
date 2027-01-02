@@ -666,16 +666,22 @@ SECTIONS = {  # titre : (icône, description)
 }
 
 
+def page_legale():
+    entete("Cadre légal", "Éditeur, protection des données, conditions d'utilisation et repères.")
+    st.html(Path(__file__).parent / "cadre_legal.html")
+
+
 def creer_pages():
     fonctions = {"Indextrad": page_indextrad, "DataTranslate": page_datatranslate,
                  "Analyseur": page_analyseur, "Historique": page_historique}
     return {"Accueil": st.Page(page_accueil, title="Accueil", icon=":material/home:", default=True),
             **{nom: st.Page(f, title=nom, icon=SECTIONS[nom][0], url_path=nom.lower())
-               for nom, f in fonctions.items()}}
+               for nom, f in fonctions.items()},
+            "Cadre légal": st.Page(page_legale, title="Cadre légal", url_path="cadre-legal", visibility="hidden")}
 
 
 def page_accueil():
-    entete("Data Manager", "Traite tes relevés et analyse tes consommations, quel que soit le fluide.")
+    entete("Conso", "Traite tes relevés et analyse tes consommations, quel que soit le fluide.")
     choisir_fluide()
     with st.container(key="accueil"):
         for colonne, (nom, (_, description)) in zip(st.columns(4), SECTIONS.items()):
@@ -1145,10 +1151,15 @@ def page_analyseur():
 
 
 def main():
-    st.set_page_config(page_title="Data Manager", layout="wide", page_icon="⚡")
+    st.set_page_config(page_title="Conso", layout="wide", page_icon="⚡")
     initialiser()
     st.html(STYLE)
-    st.navigation(list(creer_pages().values()), position="top").run()
+    pages = creer_pages()
+    page = st.navigation(list(pages.values()), position="top")
+    page.run()
+    if page.title != "Cadre légal":
+        st.divider()
+        st.page_link(pages["Cadre légal"], label="Cadre légal")
 
 
 if __name__ == "__main__":

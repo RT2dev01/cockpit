@@ -1,6 +1,9 @@
 [server]
 enableStaticServing = true
 
+[browser]
+gatherUsageStats = false
+
 [theme]
 font = "Barlow"
 headingFont = "Barlow Semi Condensed"
